@@ -29,8 +29,6 @@ import {
     TextRunData,
     TableRowData,
 } from '../types/document.types';
-import JSZip from 'jszip';
-import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { loggerUtil } from '../utils/logger.util';
 import { AppError } from '../middleware/error.middleware';
 
@@ -126,6 +124,36 @@ function buildMultilineTextRuns(text: string, options: any): TextRun[] {
         }
         return [run];
     });
+}
+
+/**
+ * Splits an array of TextRunData into an array of paragraphs (each an array of TextRunData).
+ * Preserves bold, italic, underline, color, font, fontSize across newline splits.
+ * Enables proper <w:p> separation so justified alignment never stretches the last line of a line break.
+ */
+function splitRunsByNewlines(runs: TextRunData[]): TextRunData[][] {
+    const result: TextRunData[][] = [];
+    let currentPara: TextRunData[] = [];
+
+    for (const run of runs) {
+        if (!run.text || !run.text.includes('\n')) {
+            currentPara.push(run);
+        } else {
+            const parts = run.text.split(/\r?\n/);
+            for (let i = 0; i < parts.length; i++) {
+                if (i > 0) {
+                    result.push(currentPara);
+                    currentPara = [];
+                }
+                const part = parts[i];
+                if (part.length > 0) {
+                    currentPara.push({ ...run, text: part });
+                }
+            }
+        }
+    }
+    result.push(currentPara);
+    return result;
 }
 
 /**
@@ -250,14 +278,13 @@ export class DocumentService {
             });
 
             const buffer = await Packer.toBuffer(doc);
-            const sdtBuffer = await this.injectSdtContentControls(buffer as Buffer);
 
-            loggerUtil.info('DOCX document built successfully', {
-                bufferSize: sdtBuffer.length,
+            loggerUtil.info('DOCX document built successfully (clean native Word, no SDT boxes)', {
+                bufferSize: buffer.length,
                 fileName: structure.fileName,
             });
 
-            return sdtBuffer;
+            return buffer as Buffer;
 
         } catch (error) {
             loggerUtil.error('Failed to build DOCX document', error as Error);
@@ -265,100 +292,6 @@ export class DocumentService {
         }
     }
 
-    /**
-     * Post-process DOCX XML to wrap sections with sec_UUID bookmarks inside Word Content Controls (<w:sdt>).
-     * Content Controls (<w:sdt>) are structural document tags with permanent <w:tag w:val="sec_UUID"/> attributes
-     * that survive rich-text editor round-trips (unlike bookmarks which get stripped).
-     */
-    private async injectSdtContentControls(buffer: Buffer): Promise<Buffer> {
-        try {
-            const zip = await JSZip.loadAsync(buffer);
-            const docXml = await zip.file('word/document.xml')?.async('string');
-            if (!docXml) return buffer;
-
-            const dom = new DOMParser().parseFromString(docXml, 'text/xml');
-            const bookmarkStartNodes = dom.getElementsByTagName('w:bookmarkStart');
-
-            const bookmarksToWrap: { secId: string; targetBlockNode: Element }[] = [];
-            const WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
-
-            for (let i = 0; i < bookmarkStartNodes.length; i++) {
-                const bmNode = bookmarkStartNodes.item(i) as any;
-                if (!bmNode) continue;
-
-                const name = bmNode.getAttribute('w:name') || bmNode.getAttribute('name');
-                if (name && name.startsWith('sec_')) {
-                    // Find parent block container (<w:p> or <w:tbl>)
-                    let curr: any = bmNode;
-                    let targetBlockNode: any = null;
-
-                    while (curr && curr.parentNode) {
-                        const nodeName = curr.nodeName;
-                        if (nodeName === 'w:p' || nodeName === 'w:tbl') {
-                            targetBlockNode = curr;
-                            break;
-                        }
-                        curr = curr.parentNode;
-                    }
-
-                    if (targetBlockNode && targetBlockNode.parentNode) {
-                        // Check that this block is not already wrapped in <w:sdt>
-                        const isAlreadyWrapped = targetBlockNode.parentNode.nodeName === 'w:sdtContent';
-                        if (!isAlreadyWrapped) {
-                            bookmarksToWrap.push({ secId: name, targetBlockNode });
-                        }
-                    }
-                }
-            }
-
-            if (bookmarksToWrap.length === 0) {
-                return buffer;
-            }
-
-            loggerUtil.info('Injecting XML DOM Content Controls (<w:sdt>)', { sectionCount: bookmarksToWrap.length });
-
-            let idCounter = 10000000 + Math.floor(Math.random() * 90000000);
-
-            for (const { secId, targetBlockNode } of bookmarksToWrap) {
-                const parent = (targetBlockNode as any).parentNode;
-                if (!parent) continue;
-
-                // Create <w:sdt>
-                const sdt: any = dom.createElementNS(WORD_NS, 'w:sdt');
-                const sdtPr: any = dom.createElementNS(WORD_NS, 'w:sdtPr');
-
-                const tag: any = dom.createElementNS(WORD_NS, 'w:tag');
-                tag.setAttribute('w:val', secId);
-
-                const id: any = dom.createElementNS(WORD_NS, 'w:id');
-                id.setAttribute('w:val', String(idCounter++));
-
-                const W15_NS = 'http://schemas.microsoft.com/office/word/2012/wordml';
-                const appearance: any = dom.createElementNS(W15_NS, 'w15:appearance');
-                appearance.setAttribute('w15:val', 'hidden');
-
-                sdtPr.appendChild(tag);
-                sdtPr.appendChild(id);
-                sdtPr.appendChild(appearance);
-
-                const sdtContent: any = dom.createElementNS(WORD_NS, 'w:sdtContent');
-
-                // Replace targetBlockNode with sdt in parent
-                parent.replaceChild(sdt, targetBlockNode);
-                sdtContent.appendChild(targetBlockNode);
-                sdt.appendChild(sdtPr);
-                sdt.appendChild(sdtContent);
-            }
-
-            const updatedXml = new XMLSerializer().serializeToString(dom);
-            zip.file('word/document.xml', updatedXml);
-            const sdtBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-            return sdtBuffer;
-        } catch (err) {
-            loggerUtil.error('Failed to inject XML DOM Content Controls into DOCX', err as Error);
-            return buffer;
-        }
-    }
 
     /**
      * Splits sections into grouped Word-compatible sections
@@ -639,11 +572,14 @@ export class DocumentService {
         const scan = (list: DocumentSection[]) => {
             for (const s of list) {
                 if (s.type === 'heading' && s.content) {
-                    headingInfos.push({
-                        id: `heading_${headingCounter++}`,
-                        text: stripMarkdown(s.content),
-                        level: s.level || 1,
-                    });
+                    const cleanText = stripMarkdown(s.content).replace(/[\r\n]+/g, ' ').trim();
+                    if (cleanText) {
+                        headingInfos.push({
+                            id: `heading_${headingCounter++}`,
+                            text: cleanText,
+                            level: s.level || 1,
+                        });
+                    }
                 }
                 if (s.sections) {
                     scan(s.sections);
@@ -672,7 +608,7 @@ export class DocumentService {
         // For now, let's just find by text matching (safer).
 
         const getBookmarkId = (text: string): string | undefined => {
-            const clean = stripMarkdown(text);
+            const clean = stripMarkdown(text).replace(/[\r\n]+/g, ' ').trim();
             const found = headingInfos.find(h => h.text === clean);
             return found?.id;
         };
@@ -684,7 +620,7 @@ export class DocumentService {
                 switch (section.type) {
                     case 'heading': {
                         const bookmarkId = getBookmarkId(section.content || '');
-                        children.push(this.buildHeading(section, theme, bookmarkId, secId));
+                        children.push(...this.buildHeading(section, theme, bookmarkId, secId));
                         break;
                     }
 
@@ -764,11 +700,11 @@ export class DocumentService {
     }
 
     /**
-     * Build a heading paragraph with optional bookmark for TOC linking.
-     * ALWAYS applies explicit run formatting (size, color, bold) so headings
-     * look correct even inside table cells where Word styles may not apply.
+     * Build heading paragraph(s) with optional bookmark for TOC linking.
+     * Emits clean spacer paragraphs for any leading blank lines and strictly
+     * sanitizes text so OpenXML <w:t> NEVER contains raw \r or \n.
      */
-    private buildHeading(section: DocumentSection, theme: DocumentTheme, bookmarkId?: string, secId?: string): Paragraph {
+    private buildHeading(section: DocumentSection, theme: DocumentTheme, bookmarkId?: string, secId?: string): Paragraph[] {
         const headingMap: Record<number, typeof HeadingLevel[keyof typeof HeadingLevel]> = {
             1: HeadingLevel.HEADING_1,
             2: HeadingLevel.HEADING_2,
@@ -776,7 +712,13 @@ export class DocumentService {
         };
 
         const level = section.level || 1;
-        const headingText = stripMarkdown(section.content || '');
+        const rawContent = section.content || '';
+
+        // Count leading empty newlines to emit clean spacer paragraphs
+        const leadingNewlinesMatch = rawContent.match(/^(\r?\n)+/);
+        const leadingNewlineCount = leadingNewlinesMatch ? leadingNewlinesMatch[0].split(/\r?\n/).length - 1 : 0;
+
+        const headingText = stripMarkdown(rawContent).replace(/[\r\n]+/g, ' ').trim();
 
         const headingStyles: Record<number, { size: number; color: string; spacingBefore: number; spacingAfter: number }> = {
             1: { size: FONT_SIZES.h1, color: theme.headingColor || '1A1A2E', spacingBefore: 400, spacingAfter: 200 },
@@ -784,6 +726,16 @@ export class DocumentService {
             3: { size: FONT_SIZES.h3, color: theme.subHeadingColor || '16213E', spacingBefore: 240, spacingAfter: 120 },
         };
         const style = headingStyles[level] || headingStyles[1];
+
+        const paragraphs: Paragraph[] = [];
+
+        // If user added blank lines before the heading, emit clean spacer paragraphs
+        for (let s = 0; s < leadingNewlineCount; s++) {
+            paragraphs.push(new Paragraph({
+                spacing: { before: 0, after: 120 },
+                children: [new TextRun({ text: '' })],
+            }));
+        }
 
         let runChildren: (TextRun | Bookmark)[] = [];
 
@@ -796,8 +748,10 @@ export class DocumentService {
 
         if (section.textRuns && section.textRuns.length > 0) {
             for (const run of section.textRuns) {
+                const sanitizedRunText = run.text.replace(/[\r\n]+/g, ' ').trim();
+                if (!sanitizedRunText) continue;
                 runChildren.push(new TextRun({
-                    text: run.text,
+                    text: sanitizedRunText,
                     bold: run.bold ?? true,
                     italics: run.italic || false,
                     underline: run.underline ? {} : undefined,
@@ -806,7 +760,9 @@ export class DocumentService {
                     size: run.fontSize || style.size,
                 }));
             }
-        } else {
+        }
+
+        if (runChildren.filter(c => !(c instanceof Bookmark)).length === 0) {
             runChildren.push(new TextRun({
                 text: headingText,
                 font: theme.fontFamily || 'Arial',
@@ -826,117 +782,105 @@ export class DocumentService {
             ]
             : runChildren;
 
-        return new Paragraph({
+        paragraphs.push(new Paragraph({
             heading: headingMap[level] || HeadingLevel.HEADING_1,
             spacing: { before: style.spacingBefore, after: style.spacingAfter },
             pageBreakBefore: section.pageBreakBefore || false,
             alignment: this.getAlignment(section.alignment),
             children: children as any,
-        });
+        }));
+
+        return paragraphs;
     }
 
     /**
-     * Build one or more paragraphs (plain text or rich text with textRuns)
+     * Build one or more paragraphs (plain text or rich text with textRuns).
+     * Splits multiline content into distinct <w:p> elements so justified
+     * alignment naturally left-aligns the final line and never stretches word spaces.
      */
     private buildParagraph(section: DocumentSection, theme: DocumentTheme, secId?: string): Paragraph[] {
         const secBm = secId ? [new Bookmark({ id: `sec_${secId}`, children: [new TextRun({ text: '' })] })] : [];
 
-        // If multi-paragraph rich text exists from user edits, preserve each paragraph distinctly
+        const paraGroups: TextRunData[][] = [];
         if (section.parasRuns && section.parasRuns.length > 1) {
-            return section.parasRuns.map((pRuns, index) => {
-                const runs = pRuns.flatMap((run: TextRunData) =>
-                    buildMultilineTextRuns(run.text, {
-                        bold: run.bold || false,
-                        italics: run.italic || false,
-                        underline: run.underline ? {} : undefined,
-                        size: run.fontSize || FONT_SIZES.body,
-                        font: run.font || theme.fontFamily || 'Arial',
-                        color: run.color || theme.textColor || '333333',
-                    })
-                );
-                return new Paragraph({
+            for (const pRuns of section.parasRuns) {
+                paraGroups.push(...splitRunsByNewlines(pRuns));
+            }
+        } else if (section.textRuns && section.textRuns.length > 0) {
+            paraGroups.push(...splitRunsByNewlines(section.textRuns));
+        } else {
+            const rawContent = stripMarkdown(section.content || '');
+            const rawRuns: TextRunData[] = [{
+                text: rawContent,
+                font: theme.fontFamily || 'Arial',
+                fontSize: FONT_SIZES.body,
+                color: theme.textColor || '333333',
+            }];
+            paraGroups.push(...splitRunsByNewlines(rawRuns));
+        }
+
+        const totalParas = paraGroups.length;
+        if (totalParas === 0) {
+            return [
+                new Paragraph({
                     spacing: {
-                        before: index === 0 ? section.spacing?.before : 80,
-                        after: index === section.parasRuns!.length - 1 ? (section.spacing?.after ?? 120) : 80,
+                        before: section.spacing?.before,
+                        after: section.spacing?.after ?? 120,
                         line: 276,
                         lineRule: LineRuleType.AUTO,
                     },
                     alignment: this.getAlignment(section.alignment),
-                    pageBreakBefore: index === 0 ? (section.pageBreakBefore || false) : false,
-                    children: (index === 0 ? [...secBm, ...runs] : runs) as any,
-                });
-            });
-        }
-
-        let textChildren: (TextRun | Bookmark)[];
-
-        if (section.textRuns && section.textRuns.length > 0) {
-            const runs = section.textRuns.flatMap((run: TextRunData) =>
-                buildMultilineTextRuns(run.text, {
-                    bold: run.bold || false,
-                    italics: run.italic || false,
-                    underline: run.underline ? {} : undefined,
-                    size: run.fontSize || FONT_SIZES.body,
-                    font: run.font || theme.fontFamily || 'Arial',
-                    color: run.color || theme.textColor || '333333',
+                    pageBreakBefore: section.pageBreakBefore || false,
+                    children: [...secBm, new TextRun({ text: '' })] as any,
                 })
-            );
-            textChildren = [...secBm, ...runs];
-        } else {
-            const rawContent = stripMarkdown(section.content || '');
-            const lines = rawContent.split(/\r?\n/).filter(l => l.trim().length > 0);
-            if (lines.length > 1) {
-                return lines.map((line, index) => {
-                    const runs = [
-                        new TextRun({
-                            text: line,
-                            font: theme.fontFamily || 'Arial',
-                            size: FONT_SIZES.body,
-                            color: theme.textColor || '333333',
-                        })
-                    ];
-                    return new Paragraph({
-                        spacing: {
-                            before: index === 0 ? section.spacing?.before : 80,
-                            after: index === lines.length - 1 ? (section.spacing?.after ?? 120) : 80,
-                            line: 276,
-                            lineRule: LineRuleType.AUTO,
-                        },
-                        alignment: this.getAlignment(section.alignment),
-                        pageBreakBefore: index === 0 ? (section.pageBreakBefore || false) : false,
-                        children: (index === 0 ? [...secBm, ...runs] : runs) as any,
-                    });
-                });
-            }
-
-            const runs = buildMultilineTextRuns(rawContent, {
-                font: theme.fontFamily || 'Arial',
-                size: FONT_SIZES.body,
-                color: theme.textColor || '333333',
-            });
-            textChildren = [...secBm, ...runs];
+            ];
         }
 
-        return [
-            new Paragraph({
+        return paraGroups.map((pRuns, index) => {
+            const isFirst = index === 0;
+            const isLast = index === totalParas - 1;
+
+            const textRuns: (TextRun | Bookmark)[] = pRuns.map(run => new TextRun({
+                text: run.text,
+                bold: run.bold || false,
+                italics: run.italic || false,
+                underline: run.underline ? {} : undefined,
+                size: run.fontSize || FONT_SIZES.body,
+                font: run.font || theme.fontFamily || 'Arial',
+                color: run.color || theme.textColor || '333333',
+            }));
+
+            // If empty paragraph (user entered a blank line), render an empty run so Word keeps the blank line
+            const children = pRuns.length === 0 ? [new TextRun({ text: '' })] : textRuns;
+
+            return new Paragraph({
                 spacing: {
-                    before: section.spacing?.before,
-                    after: section.spacing?.after ?? 120,
+                    before: isFirst ? section.spacing?.before : (pRuns.length === 0 ? 0 : 80),
+                    after: isLast ? (section.spacing?.after ?? 120) : (pRuns.length === 0 ? 120 : 80),
                     line: 276,
                     lineRule: LineRuleType.AUTO,
                 },
                 alignment: this.getAlignment(section.alignment),
-                pageBreakBefore: section.pageBreakBefore || false,
-                children: textChildren as any,
-            }),
-        ];
+                pageBreakBefore: isFirst ? (section.pageBreakBefore || false) : false,
+                children: (isFirst ? [...secBm, ...children] : children) as any,
+            });
+        });
     }
 
     /**
      * Build bullet list items (using LevelFormat.BULLET - NEVER unicode bullets)
      */
     private buildBulletList(section: DocumentSection, theme: DocumentTheme, secId?: string): Paragraph[] {
-        const items = section.items || [];
+        let items = section.items;
+        if (!items || items.length === 0) {
+            if (section.content && section.content.trim()) {
+                items = section.content.split('\n').map(s => s.trim()).filter(Boolean);
+            } else {
+                items = [];
+            }
+        } else {
+            items = items.map(s => s.trim()).filter(Boolean);
+        }
         const paragraphs: Paragraph[] = [];
 
         if (items.length > 0) {
@@ -968,13 +912,11 @@ export class DocumentService {
                 paragraphs.push(
                     new Paragraph({
                         numbering: { reference: 'bullets', level: 0 },
-                        spacing: { after: 80, line: 276, lineRule: LineRuleType.AUTO },
+                        spacing: { after: i === items.length - 1 ? 160 : 80, line: 276, lineRule: LineRuleType.AUTO },
                         children: [...secBm, ...itemChildren] as any,
                     })
                 );
             }
-
-            paragraphs.push(new Paragraph({ spacing: { after: 160 }, children: [] }));
         }
 
         return paragraphs;
@@ -984,7 +926,16 @@ export class DocumentService {
      * Build numbered list items
      */
     private buildNumberedList(section: DocumentSection, theme: DocumentTheme, secId?: string): Paragraph[] {
-        const items = section.items || [];
+        let items = section.items;
+        if (!items || items.length === 0) {
+            if (section.content && section.content.trim()) {
+                items = section.content.split('\n').map(s => s.trim()).filter(Boolean);
+            } else {
+                items = [];
+            }
+        } else {
+            items = items.map(s => s.trim()).filter(Boolean);
+        }
         const paragraphs: Paragraph[] = [];
 
         if (items.length > 0) {
@@ -1018,13 +969,11 @@ export class DocumentService {
                 paragraphs.push(
                     new Paragraph({
                         numbering: { reference: ref, level: 0 },
-                        spacing: { after: 80, line: 276, lineRule: LineRuleType.AUTO },
+                        spacing: { after: i === items.length - 1 ? 160 : 80, line: 276, lineRule: LineRuleType.AUTO },
                         children: [...secBm, ...itemChildren] as any,
                     })
                 );
             }
-
-            paragraphs.push(new Paragraph({ spacing: { after: 160 }, children: [] }));
         }
 
         return paragraphs;
@@ -1344,7 +1293,7 @@ export class DocumentService {
         // ─── TOC Title with bottom accent border ───
         elements.push(
             new Paragraph({
-                pageBreakBefore: section.pageBreakBefore || false,
+                pageBreakBefore: section.pageBreakBefore !== undefined ? section.pageBreakBefore : true,
                 spacing: { before: 600, after: 80 },
                 border: {
                     bottom: {
@@ -1355,6 +1304,7 @@ export class DocumentService {
                     },
                 },
                 children: [
+                    new Bookmark({ id: '_toc_block_start', children: [new TextRun({ text: '' })] }),
                     ...secBm,
                     new TextRun({
                         text: tocTitle,
@@ -1422,6 +1372,16 @@ export class DocumentService {
                     ],
                 })
             );
+        }
+
+        if (elements.length > 0) {
+            // Append end bookmark to last element's children so parser knows TOC boundary ended
+            elements.push(new Paragraph({
+                spacing: { before: 0, after: 0 },
+                children: [
+                    new Bookmark({ id: '_toc_block_end', children: [new TextRun({ text: '' })] })
+                ] as any
+            }));
         }
 
         return elements;

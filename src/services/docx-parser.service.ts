@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
 import { DOMParser } from '@xmldom/xmldom';
-import { DocumentSection, DocumentStructure } from '../types/document.types';
+import { DocumentSection, DocumentStructure, TableRowData, TableCellData } from '../types/document.types';
 import { loggerUtil } from '../utils/logger.util';
 
 type DomElement = any;
@@ -12,6 +12,19 @@ export interface OrphanBlock {
     beforeSectionId: string | null;
     /** UUID of the section immediately AFTER this orphan in the document, or null if at the very bottom */
     afterSectionId: string | null;
+}
+
+export interface ParsedBlock {
+    type: DocumentSection['type'];
+    content: string;
+    textRuns?: any[];
+    parasRuns?: any[][];
+    rows?: TableRowData[];
+    level?: number;
+    secId?: string | null;
+    pageBreakBefore?: boolean;
+    items?: string[];
+    itemRuns?: any[][];
 }
 
 /**
@@ -27,6 +40,8 @@ export interface ParsedDocxResult {
     orphanContent: string[];
     /** Structured orphan blocks with before/after neighbor section IDs for positional insertion */
     orphanBlocks: OrphanBlock[];
+    /** All document blocks extracted in linear top-to-bottom order (for heading-anchored alignment) */
+    blocks: ParsedBlock[];
     /** Document-level fields if changed by user */
     documentLevel: {
         margins?: DocumentStructure['margins'];
@@ -55,63 +70,77 @@ const isTruthyAttr = (val: string | null | undefined): boolean => {
 };
 
 /**
- * Extract text runs from a <w:p> Element, preserving inline formatting.
+ * Extract text runs from a <w:p> Element, preserving inline formatting and line breaks (<w:br>).
  */
 const extractRunsFromElement = (p: DomElement): { text: string; bold?: boolean; italic?: boolean; underline?: boolean; color?: string; font?: string; fontSize?: number }[] => {
     const runs: { text: string; bold?: boolean; italic?: boolean; underline?: boolean; color?: string; font?: string; fontSize?: number }[] = [];
-    const rNodes = p.getElementsByTagName('w:r');
+    if (!p || !p.childNodes) return runs;
 
-    for (let i = 0; i < rNodes.length; i++) {
-        const r = rNodes.item(i) as DomElement;
-        if (!r) continue;
+    for (let i = 0; i < p.childNodes.length; i++) {
+        const node = p.childNodes.item(i) as DomElement;
+        if (!node || node.nodeType !== 1) continue;
 
-        const tNodes = r.getElementsByTagName('w:t');
-        let text = '';
-        for (let j = 0; j < tNodes.length; j++) {
-            text += tNodes.item(j)?.textContent ?? '';
+        if (node.nodeName === 'w:br' || node.nodeName === 'w:cr') {
+            runs.push({ text: '\n' });
+            continue;
         }
-        if (!text) continue;
 
-        const rPr = r.getElementsByTagName('w:rPr')[0] as DomElement | undefined;
-        let bold: boolean | undefined = undefined;
-        let italic: boolean | undefined = undefined;
-        let underline: boolean | undefined = undefined;
-        let color: string | undefined = undefined;
-        let font: string | undefined = undefined;
-        let fontSize: number | undefined = undefined;
-
-        if (rPr) {
-            const b = rPr.getElementsByTagName('w:b')[0] as DomElement | undefined;
-            if (b) bold = isTruthyAttr(b.getAttribute('w:val') ?? '1');
-
-            const it = rPr.getElementsByTagName('w:i')[0] as DomElement | undefined;
-            if (it) italic = isTruthyAttr(it.getAttribute('w:val') ?? '1');
-
-            const u = rPr.getElementsByTagName('w:u')[0] as DomElement | undefined;
-            if (u) underline = isTruthyAttr(u.getAttribute('w:val') ?? 'single');
-
-            const c = rPr.getElementsByTagName('w:color')[0] as DomElement | undefined;
-            if (c) color = c.getAttribute('w:val') || undefined;
-
-            const f = rPr.getElementsByTagName('w:rFonts')[0] as DomElement | undefined;
-            if (f) font = f.getAttribute('w:ascii') || f.getAttribute('w:hAnsi') || undefined;
-
-            const sz = rPr.getElementsByTagName('w:sz')[0] as DomElement | undefined;
-            if (sz) {
-                const parsed = parseInt(sz.getAttribute('w:val') || '0', 10);
-                if (parsed > 0) fontSize = parsed;
+        if (node.nodeName === 'w:r') {
+            let text = '';
+            for (let j = 0; j < (node.childNodes?.length || 0); j++) {
+                const child = node.childNodes.item(j) as DomElement;
+                if (!child || child.nodeType !== 1) continue;
+                if (child.nodeName === 'w:t') {
+                    text += child.textContent ?? '';
+                } else if (child.nodeName === 'w:br' || child.nodeName === 'w:cr') {
+                    text += '\n';
+                } else if (child.nodeName === 'w:tab') {
+                    text += '\t';
+                }
             }
-        }
+            if (!text) continue;
 
-        runs.push({
-            text,
-            bold: bold || undefined,
-            italic: italic || undefined,
-            underline: underline || undefined,
-            color,
-            font,
-            fontSize,
-        });
+            const rPr = node.getElementsByTagName('w:rPr')[0] as DomElement | undefined;
+            let bold: boolean | undefined = undefined;
+            let italic: boolean | undefined = undefined;
+            let underline: boolean | undefined = undefined;
+            let color: string | undefined = undefined;
+            let font: string | undefined = undefined;
+            let fontSize: number | undefined = undefined;
+
+            if (rPr) {
+                const b = rPr.getElementsByTagName('w:b')[0] as DomElement | undefined;
+                if (b) bold = isTruthyAttr(b.getAttribute('w:val') ?? '1');
+
+                const it = rPr.getElementsByTagName('w:i')[0] as DomElement | undefined;
+                if (it) italic = isTruthyAttr(it.getAttribute('w:val') ?? '1');
+
+                const u = rPr.getElementsByTagName('w:u')[0] as DomElement | undefined;
+                if (u) underline = isTruthyAttr(u.getAttribute('w:val') ?? 'single');
+
+                const c = rPr.getElementsByTagName('w:color')[0] as DomElement | undefined;
+                if (c) color = c.getAttribute('w:val') || undefined;
+
+                const f = rPr.getElementsByTagName('w:rFonts')[0] as DomElement | undefined;
+                if (f) font = f.getAttribute('w:ascii') || f.getAttribute('w:hAnsi') || undefined;
+
+                const sz = rPr.getElementsByTagName('w:sz')[0] as DomElement | undefined;
+                if (sz) {
+                    const parsed = parseInt(sz.getAttribute('w:val') || '0', 10);
+                    if (parsed > 0) fontSize = parsed;
+                }
+            }
+
+            runs.push({
+                text,
+                bold: bold || undefined,
+                italic: italic || undefined,
+                underline: underline || undefined,
+                color,
+                font,
+                fontSize,
+            });
+        }
     }
 
     return runs;
@@ -263,6 +292,7 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
         sectionOrder: [],
         orphanContent: [],
         orphanBlocks: [],
+        blocks: [],
         documentLevel: {},
     };
 
@@ -298,13 +328,48 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
         }
     }
 
+    // ── Step 3.5: Parse numbering.xml to differentiate bullet vs numbered lists ──
+    const numIdFormatMap = new Map<string, 'bullet_list' | 'numbered_list'>();
+    const numberingXml = await zip.file('word/numbering.xml')?.async('string');
+    if (numberingXml) {
+        try {
+            const numDom = new DOMParser().parseFromString(numberingXml, 'text/xml');
+            const abstractFmtMap = new Map<string, 'bullet_list' | 'numbered_list'>();
+            const abstractNums = numDom.getElementsByTagName('w:abstractNum');
+            for (let a = 0; a < abstractNums.length; a++) {
+                const ab = abstractNums.item(a) as DomElement;
+                const abId = ab?.getAttribute('w:abstractNumId');
+                const lvl = ab?.getElementsByTagName('w:lvl')[0] as DomElement | undefined;
+                const numFmt = lvl?.getElementsByTagName('w:numFmt')[0]?.getAttribute('w:val');
+                if (abId) {
+                    const isBullet = numFmt === 'bullet';
+                    abstractFmtMap.set(abId, isBullet ? 'bullet_list' : 'numbered_list');
+                }
+            }
+            const nums = numDom.getElementsByTagName('w:num');
+            for (let n = 0; n < nums.length; n++) {
+                const numEl = nums.item(n) as DomElement;
+                const numId = numEl?.getAttribute('w:numId');
+                const abRef = numEl?.getElementsByTagName('w:abstractNumId')[0]?.getAttribute('w:val');
+                if (numId && abRef && abstractFmtMap.has(abRef)) {
+                    numIdFormatMap.set(numId, abstractFmtMap.get(abRef)!);
+                }
+            }
+        } catch {
+            // Ignore numbering parsing error
+        }
+    }
+
     // ── Step 4: Extract blocks in exact top-to-bottom document order ───────────
     const blocks = getBodyBlocks(body);
 
     let currentId: string | null = null;
+    let currentIsList = false;
+    let currentListType: 'bullet_list' | 'numbered_list' = 'bullet_list';
     const currentParas: DomElement[] = [];
     let currentRows: string[][] = [];
     let currentHasPageBreak = false;
+    let inTocBlock = false;
 
     // Orphan tracking
     let orphanParas: string[] = [];
@@ -345,6 +410,15 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
                 const r = extractRunsFromElement(p);
                 return r.map(x => x.text).join('');
             }).join('\n');
+
+            if (currentIsList) {
+                update.type = currentListType;
+                update.items = currentParas.map(p => {
+                    const r = extractRunsFromElement(p);
+                    return r.map(x => x.text).join('');
+                });
+                update.itemRuns = currentParas.map(p => extractRunsFromElement(p));
+            }
 
             const hasFormatting = runs.some(r => r.bold || r.italic || r.underline || r.color || r.font !== undefined || r.fontSize !== undefined);
             update.textRuns = (runs.length > 1 || hasFormatting) ? runs : undefined;
@@ -389,6 +463,7 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
             currentRows = [];
             currentId = block.secId;
             currentHasPageBreak = false;
+            currentIsList = false;
             if (!result.sectionOrder.includes(block.secId)) {
                 result.sectionOrder.push(block.secId);
             }
@@ -396,13 +471,150 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
 
         if (block.type === 'p') {
             const p = block.node;
-            if (hasPageBreak(p)) {
+            const pb = hasPageBreak(p);
+            if (pb) {
                 currentHasPageBreak = true;
             }
 
             const runs = extractRunsFromElement(p);
+            const text = runs.map(r => r.text).join('');
+            const cleanText = text.trim();
+
+            // ── Table of Contents Detection & Folding ─────────────────────────────
+            const bms = p.getElementsByTagName('w:bookmarkStart');
+            let hasTocStart = false;
+            let hasTocEnd = false;
+            for (let b = 0; b < bms.length; b++) {
+                const bmName = bms.item(b)?.getAttribute('w:name') || '';
+                if (bmName === '_toc_block_start') hasTocStart = true;
+                if (bmName === '_toc_block_end') hasTocEnd = true;
+            }
+
+            const isTocTitle = cleanText.toLowerCase() === 'table of contents' || hasTocStart;
+
+            if (isTocTitle) {
+                inTocBlock = true;
+                result.blocks.push({
+                    type: 'table_of_contents',
+                    content: cleanText || 'Table of Contents',
+                    pageBreakBefore: true,
+                    secId: block.secId || null,
+                });
+                if (block.secId) {
+                    result.sections.set(block.secId, {
+                        id: block.secId,
+                        content: cleanText || 'Table of Contents',
+                        pageBreakBefore: true,
+                    });
+                }
+                continue;
+            }
+
+            if (inTocBlock) {
+                if (hasTocEnd) {
+                    inTocBlock = false;
+                    continue;
+                }
+
+                // Check if this paragraph is a TOC entry or empty gap
+                const hasHyperlink = p.getElementsByTagName('w:hyperlink').length > 0;
+                const hasTab = text.includes('\t');
+                const isEmptyGap = runs.length === 0 || cleanText === '';
+
+                const pPr = p.getElementsByTagName('w:pPr')[0] as DomElement | undefined;
+                const pStyle = pPr?.getElementsByTagName('w:pStyle')[0]?.getAttribute('w:val') || '';
+                const isHeading = /Heading\d|Title/i.test(pStyle);
+
+                if (isHeading || (!hasHyperlink && !hasTab && !isEmptyGap)) {
+                    inTocBlock = false;
+                    // Exit TOC block and continue processing as normal paragraph/heading below
+                } else {
+                    // Suppress internal TOC entry from becoming an orphan body paragraph
+                    continue;
+                }
+            }
+
+            // Record into linear blocks list for heading-anchored reconciliation
+            const pPr = p.getElementsByTagName('w:pPr')[0] as DomElement | undefined;
+            const pStyle = pPr?.getElementsByTagName('w:pStyle')[0]?.getAttribute('w:val') || '';
+            let hLevel: number | undefined = undefined;
+            const hMatch = pStyle.match(/Heading(\d)/i);
+            if (hMatch) {
+                hLevel = parseInt(hMatch[1], 10);
+            } else if (/Title/i.test(pStyle)) {
+                hLevel = 1;
+            }
+
+            let blockType: DocumentSection['type'] = 'paragraph';
+            const numPr = pPr?.getElementsByTagName('w:numPr')[0];
+            if (hLevel !== undefined) {
+                blockType = 'heading';
+            } else if (numPr) {
+                const numIdVal = numPr.getElementsByTagName('w:numId')[0]?.getAttribute('w:val');
+                blockType = (numIdVal && numIdFormatMap.get(numIdVal)) || 'bullet_list';
+            } else if (text.trim().toLowerCase() === 'references' || text.trim().toLowerCase().startsWith('references')) {
+                blockType = 'references';
+            }
+
+            const isList = blockType === 'bullet_list' || blockType === 'numbered_list';
+            if (block.secId && isList) {
+                currentIsList = true;
+                currentListType = blockType as 'bullet_list' | 'numbered_list';
+            }
+
+            const hasFmt = runs.some(r => r.bold || r.italic || r.underline || r.color || r.font !== undefined || r.fontSize !== undefined);
+
+            // Contiguous list item aggregation for linear blocks list
+            const lastBlock = result.blocks.length > 0 ? result.blocks[result.blocks.length - 1] : null;
+            const canMergeWithLast = isList && lastBlock && lastBlock.type === blockType && (!block.secId || block.secId === lastBlock.secId);
+
+            if (canMergeWithLast && lastBlock) {
+                if (!lastBlock.items) {
+                    lastBlock.items = [lastBlock.content];
+                    lastBlock.itemRuns = lastBlock.textRuns ? [lastBlock.textRuns] : [];
+                }
+                lastBlock.items.push(text);
+                if (runs.length > 0) {
+                    if (!lastBlock.itemRuns) lastBlock.itemRuns = [];
+                    lastBlock.itemRuns.push(runs);
+                }
+                lastBlock.content = lastBlock.items.join('\n');
+            } else if (blockType === 'heading') {
+                const headingCleanText = text.replace(/^[\r\n]+|[\r\n]+$/g, '').trim();
+                const headingCleanRuns = runs
+                    .map(r => ({ ...r, text: r.text.replace(/[\r\n]+/g, ' ').trim() }))
+                    .filter(r => r.text.length > 0);
+
+                result.blocks.push({
+                    type: blockType,
+                    content: headingCleanText,
+                    textRuns: (headingCleanRuns.length > 1 || hasFmt) ? headingCleanRuns : undefined,
+                    level: hLevel,
+                    secId: block.secId || null,
+                    pageBreakBefore: pb || undefined,
+                });
+            } else {
+                result.blocks.push({
+                    type: blockType,
+                    content: text,
+                    items: isList ? [text] : undefined,
+                    itemRuns: isList && runs.length > 0 ? [runs] : undefined,
+                    textRuns: (runs.length > 1 || hasFmt) ? runs : undefined,
+                    level: hLevel,
+                    secId: block.secId || null,
+                    pageBreakBefore: pb || undefined,
+                });
+            }
 
             if (!block.secId) {
+                // If this is a continuation bullet of the active list section, group it with the section!
+                if (currentId && currentIsList && isList && blockType === currentListType) {
+                    if (runs.length > 0) {
+                        currentParas.push(p);
+                    }
+                    continue;
+                }
+
                 // This paragraph is completely outside any section tag -> genuine new content added by user
                 if (currentId) {
                     flushSection();
@@ -410,6 +622,7 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
                     currentRows = [];
                     currentId = null;
                     currentHasPageBreak = false;
+                    currentIsList = false;
                 }
                 if (runs.length > 0) {
                     orphanParas.push(runs.map(r => r.text).join(''));
@@ -428,33 +641,46 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
             }
         } else if (block.type === 'tbl') {
             const tbl = block.node;
-            if (currentId) {
-                const trNodes = tbl.getElementsByTagName('w:tr');
-                for (let r = 0; r < trNodes.length; r++) {
-                    const tr = trNodes.item(r) as Element;
-                    if (!tr) continue;
+            const trNodes = tbl.getElementsByTagName('w:tr');
+            const tblRows: TableRowData[] = [];
 
-                    const rowText: string[] = [];
-                    const tcNodes = tr.getElementsByTagName('w:tc');
+            for (let r = 0; r < trNodes.length; r++) {
+                const tr = trNodes.item(r) as Element;
+                if (!tr) continue;
 
-                    for (let c = 0; c < tcNodes.length; c++) {
-                        const tc = tcNodes.item(c) as Element;
-                        if (!tc) continue;
+                const rowText: string[] = [];
+                const tcNodes = tr.getElementsByTagName('w:tc');
+                const cells: TableCellData[] = [];
 
-                        const cellParas = tc.getElementsByTagName('w:p');
-                        const cellLines: string[] = [];
-                        for (let pIdx = 0; pIdx < cellParas.length; pIdx++) {
-                            const cp = cellParas.item(pIdx) as Element;
-                            if (!cp) continue;
-                            const runs = extractRunsFromElement(cp);
-                            const text = runs.map(x => x.text).join('');
-                            if (text) cellLines.push(text);
-                        }
-                        rowText.push(cellLines.join('\n'));
+                for (let c = 0; c < tcNodes.length; c++) {
+                    const tc = tcNodes.item(c) as Element;
+                    if (!tc) continue;
+
+                    const cellParas = tc.getElementsByTagName('w:p');
+                    const cellLines: string[] = [];
+                    for (let pIdx = 0; pIdx < cellParas.length; pIdx++) {
+                        const cp = cellParas.item(pIdx) as Element;
+                        if (!cp) continue;
+                        const runs = extractRunsFromElement(cp);
+                        const t = runs.map(x => x.text).join('');
+                        if (t) cellLines.push(t);
                     }
+                    const cellContent = cellLines.join('\n');
+                    rowText.push(cellContent);
+                    cells.push({ text: cellContent });
+                }
+                if (currentId) {
                     currentRows.push(rowText);
                 }
+                tblRows.push({ isHeader: r === 0, cells });
             }
+
+            result.blocks.push({
+                type: 'table',
+                content: tblRows.flatMap(row => (row.cells || []).map((c: any) => c.text)).join('\n'),
+                rows: tblRows,
+                secId: block.secId || null,
+            });
         }
     }
 

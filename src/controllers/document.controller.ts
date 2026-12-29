@@ -10,7 +10,399 @@ import { GenerateDocRequest, DocumentSection, DocumentStructure } from '../types
 import { AuthRequest } from './chat.controller';
 import { ConversationRepository } from '../repositories/conversation.repository';
 import { MessageRepository } from '../repositories/message.repository';
-import { extractSectionsFromDocx } from '../services/docx-parser.service';
+import { extractSectionsFromDocx, ParsedBlock } from '../services/docx-parser.service';
+
+// ── Heading-Anchored Reconciler Helpers (Industry-Standard Diffing) ─────────────
+
+function getSectionRawText(s: { content?: string; textRuns?: any[]; items?: string[] } | null | undefined): string {
+    if (!s) return '';
+    if (s.items && s.items.length > 0) return s.items.join(' ');
+    if (s.content) return s.content;
+    if (s.textRuns && s.textRuns.length > 0) return s.textRuns.map((r: any) => r.text).join('');
+    return '';
+}
+
+function stringBigramSimilarity(str1: string, str2: string): number {
+    const s1 = (str1 || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const s2 = (str2 || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    if (s1 === s2) return 1.0;
+    if (!s1 || !s2) return 0.0;
+    if (s1.length < 2 || s2.length < 2) return s1 === s2 ? 1.0 : 0.0;
+
+    const bigrams1 = new Map<string, number>();
+    for (let i = 0; i < s1.length - 1; i++) {
+        const bg = s1.substr(i, 2);
+        bigrams1.set(bg, (bigrams1.get(bg) || 0) + 1);
+    }
+    let intersection = 0;
+    for (let i = 0; i < s2.length - 1; i++) {
+        const bg = s2.substr(i, 2);
+        const count = bigrams1.get(bg) || 0;
+        if (count > 0) {
+            bigrams1.set(bg, count - 1);
+            intersection++;
+        }
+    }
+    return (2.0 * intersection) / ((s1.length - 1) + (s2.length - 1));
+}
+
+function computeBlockScore(sec: DocumentSection, block: ParsedBlock): number {
+    if (block.secId && sec.id === block.secId) return 1.0;
+
+    let typeMatch = false;
+    if (sec.type === block.type) typeMatch = true;
+    else if ((sec.type === 'bullet_list' || sec.type === 'numbered_list') && (block.type === 'bullet_list' || block.type === 'numbered_list')) typeMatch = true;
+
+    if (!typeMatch) return 0.0;
+
+    const textSim = stringBigramSimilarity(getSectionRawText(sec), getSectionRawText(block));
+
+    if (sec.type === 'heading') {
+        if (textSim > 0.8) return 0.95 + 0.05 * textSim;
+        if (sec.level === block.level && textSim > 0.3) return 0.7 + 0.25 * textSim;
+        return 0.3 * textSim;
+    }
+
+    if (sec.type === 'bullet_list' || sec.type === 'numbered_list') {
+        if (textSim > 0.5) return 0.8 + 0.2 * textSim;
+        return textSim;
+    }
+
+    return 0.5 + 0.5 * textSim;
+}
+
+function alignChapterItems(originals: DocumentSection[], extracted: ParsedBlock[]): { orig: DocumentSection | null; block: ParsedBlock | null }[] {
+    const N = originals.length;
+    const M = extracted.length;
+    const GAP = -0.2;
+    const dp = Array.from({ length: N + 1 }, () => new Float32Array(M + 1));
+
+    for (let i = 0; i <= N; i++) dp[i][0] = i * GAP;
+    for (let j = 0; j <= M; j++) dp[0][j] = j * GAP;
+
+    for (let i = 1; i <= N; i++) {
+        for (let j = 1; j <= M; j++) {
+            const score = computeBlockScore(originals[i - 1], extracted[j - 1]);
+            const match = dp[i - 1][j - 1] + (score > 0.4 ? score : -0.5);
+            const del = dp[i - 1][j] + GAP;
+            const ins = dp[i][j - 1] + GAP;
+            dp[i][j] = Math.max(match, del, ins);
+        }
+    }
+
+    let i = N, j = M;
+    const aligned: { orig: DocumentSection | null; block: ParsedBlock | null }[] = [];
+    while (i > 0 || j > 0) {
+        if (i > 0 && j > 0) {
+            const score = computeBlockScore(originals[i - 1], extracted[j - 1]);
+            const matchScore = dp[i - 1][j - 1] + (score > 0.4 ? score : -0.5);
+            if (Math.abs(dp[i][j] - matchScore) < 1e-4) {
+                aligned.push({ orig: originals[i - 1], block: extracted[j - 1] });
+                i--; j--;
+                continue;
+            }
+        }
+        if (i > 0 && Math.abs(dp[i][j] - (dp[i - 1][j] + GAP)) < 1e-4) {
+            aligned.push({ orig: originals[i - 1], block: null });
+            i--;
+        } else {
+            aligned.push({ orig: null, block: extracted[j - 1] });
+            j--;
+        }
+    }
+    return aligned.reverse();
+}
+
+function splitIntoHeadingGroups<T extends { type: string; level?: number; content?: string }>(items: T[]): { heading: T | null; items: T[] }[] {
+    const groups: { heading: T | null; items: T[] }[] = [];
+    let current: { heading: T | null; items: T[] } = { heading: null, items: [] };
+
+    for (const item of items) {
+        // Group boundary: Major Level 1 Headings, or table_of_contents, or major standalone section
+        const isMajorHeading = (item.type === 'heading' && (!item.level || item.level === 1)) || item.type === 'table_of_contents';
+        if (isMajorHeading) {
+            if (current.heading !== null || current.items.length > 0) {
+                groups.push(current);
+            }
+            current = { heading: item, items: [] };
+        } else {
+            current.items.push(item);
+        }
+    }
+    groups.push(current);
+    return groups;
+}
+
+function alignHeadingGroups<T extends { heading: any; items: any[] }>(
+    origGroups: T[],
+    extGroups: T[]
+): { orig: T | null; ext: T | null }[] {
+    const N = origGroups.length;
+    const M = extGroups.length;
+
+    const computeGroupScore = (og: T, eg: T): number => {
+        if (!og.heading && !eg.heading) return 1.0;
+        if (!og.heading || !eg.heading) return -0.4;
+
+        if (og.heading.type === 'table_of_contents' && eg.heading.type === 'table_of_contents') return 1.0;
+
+        // Match by section ID if available
+        if (og.heading.id && eg.heading.secId && og.heading.id === eg.heading.secId) return 1.0;
+
+        const oText = getSectionRawText(og.heading);
+        const eText = getSectionRawText(eg.heading);
+        if (oText === eText && oText.length > 0) return 1.0;
+
+        const sim = stringBigramSimilarity(oText, eText);
+        return sim > 0.35 ? sim : -0.5;
+    };
+
+    const GAP = -0.25;
+    const dp = Array.from({ length: N + 1 }, () => new Float32Array(M + 1));
+    for (let i = 0; i <= N; i++) dp[i][0] = i * GAP;
+    for (let j = 0; j <= M; j++) dp[0][j] = j * GAP;
+
+    for (let i = 1; i <= N; i++) {
+        for (let j = 1; j <= M; j++) {
+            const score = computeGroupScore(origGroups[i - 1], extGroups[j - 1]);
+            const match = dp[i - 1][j - 1] + (score > 0.3 ? score : -0.6);
+            const del = dp[i - 1][j] + GAP;
+            const ins = dp[i][j - 1] + GAP;
+            dp[i][j] = Math.max(match, del, ins);
+        }
+    }
+
+    let i = N, j = M;
+    const aligned: { orig: T | null; ext: T | null }[] = [];
+    while (i > 0 || j > 0) {
+        if (i > 0 && j > 0) {
+            const score = computeGroupScore(origGroups[i - 1], extGroups[j - 1]);
+            const matchScore = dp[i - 1][j - 1] + (score > 0.3 ? score : -0.6);
+            if (Math.abs(dp[i][j] - matchScore) < 1e-4) {
+                aligned.push({ orig: origGroups[i - 1], ext: extGroups[j - 1] });
+                i--; j--;
+                continue;
+            }
+        }
+        if (i > 0 && Math.abs(dp[i][j] - (dp[i - 1][j] + GAP)) < 1e-4) {
+            aligned.push({ orig: origGroups[i - 1], ext: null });
+            i--;
+        } else {
+            aligned.push({ orig: null, ext: extGroups[j - 1] });
+            j--;
+        }
+    }
+    return aligned.reverse();
+}
+
+export function reconcileSectionsHeadingAnchored(
+    existingSections: DocumentSection[],
+    extractedBlocks: ParsedBlock[],
+    theme?: any
+): { updatedSections: DocumentSection[]; changedCount: number } {
+    const origGroups = splitIntoHeadingGroups(existingSections);
+    const extGroups = splitIntoHeadingGroups(extractedBlocks);
+
+    const alignedGroups = alignHeadingGroups(origGroups, extGroups);
+
+    const resultSections: DocumentSection[] = [];
+    let changedCount = 0;
+
+    for (const groupPair of alignedGroups) {
+        const extGroup = groupPair.ext;
+        const origGroup = groupPair.orig;
+
+        // If a group was completely deleted in the edit
+        if (origGroup && !extGroup) {
+            changedCount += origGroup.items.length + (origGroup.heading ? 1 : 0);
+            continue;
+        }
+
+        if (!extGroup) continue;
+
+        // 1. Process Group Heading
+        if (extGroup.heading) {
+            if (origGroup && origGroup.heading) {
+                const hSec: DocumentSection = { ...(origGroup.heading as DocumentSection) };
+                let hUpdated = false;
+                const cleanExtContent = (extGroup.heading.content !== undefined) ? extGroup.heading.content.replace(/^[\r\n]+|[\r\n]+$/g, '').trim() : undefined;
+                if (cleanExtContent !== undefined && cleanExtContent !== getSectionRawText(origGroup.heading)) {
+                    hSec.content = cleanExtContent;
+                    hUpdated = true;
+                }
+                if (extGroup.heading.textRuns && JSON.stringify(origGroup.heading.textRuns) !== JSON.stringify(extGroup.heading.textRuns)) {
+                    hSec.textRuns = extGroup.heading.textRuns
+                        .map(r => ({ ...r, text: r.text.replace(/[\r\n]+/g, ' ').trim() }))
+                        .filter(r => r.text.length > 0);
+                    hUpdated = true;
+                }
+                if (extGroup.heading.level) hSec.level = extGroup.heading.level;
+
+                // Page break logic: Level 1 always breaks page, Level 2+ NEVER breaks page
+                if (hSec.level && hSec.level > 1) {
+                    hSec.pageBreakBefore = false;
+                } else if (hSec.type === 'table_of_contents' || (!hSec.level || hSec.level === 1)) {
+                    hSec.pageBreakBefore = extGroup.heading.pageBreakBefore !== undefined ? extGroup.heading.pageBreakBefore : (origGroup.heading.pageBreakBefore ?? true);
+                }
+
+                resultSections.push(hSec);
+                if (hUpdated) changedCount++;
+            } else {
+                // Newly added Major Heading
+                const isSubheading = extGroup.heading.level && extGroup.heading.level > 1;
+                const cleanExtContent = (extGroup.heading.content || '').replace(/^[\r\n]+|[\r\n]+$/g, '').trim();
+                const cleanExtRuns = extGroup.heading.textRuns
+                    ? extGroup.heading.textRuns.map(r => ({ ...r, text: r.text.replace(/[\r\n]+/g, ' ').trim() })).filter(r => r.text.length > 0)
+                    : undefined;
+                resultSections.push({
+                    id: randomUUID(),
+                    type: extGroup.heading.type || 'heading',
+                    content: cleanExtContent,
+                    textRuns: cleanExtRuns,
+                    level: extGroup.heading.level || 1,
+                    pageBreakBefore: isSubheading ? false : (extGroup.heading.pageBreakBefore ?? true),
+                });
+                changedCount++;
+            }
+        }
+
+        // 2. Align items inside this heading group
+        const origItems = origGroup ? (origGroup.items as DocumentSection[]) : [];
+        const alignedItems = alignChapterItems(origItems, extGroup.items as ParsedBlock[]);
+
+        for (const pair of alignedItems) {
+            if (pair.orig && pair.block) {
+                // If a heading was completely cleared/emptied in Word, user deleted the heading
+                if (pair.orig.type === 'heading' && !pair.block.content?.trim()) {
+                    changedCount++;
+                    continue;
+                }
+                // If a paragraph was completely cleared/emptied, user deleted the paragraph
+                if (pair.orig.type === 'paragraph' && !pair.block.content?.trim() && (!pair.block.textRuns || pair.block.textRuns.length === 0)) {
+                    changedCount++;
+                    continue;
+                }
+
+                const updatedSec: DocumentSection = { ...pair.orig };
+                let secUpdated = false;
+
+                const isList = pair.block.type === 'bullet_list' || pair.block.type === 'numbered_list';
+                if (isList) {
+                    if (pair.block.type !== updatedSec.type) {
+                        updatedSec.type = pair.block.type;
+                        secUpdated = true;
+                    }
+                    const newItems = (pair.block.items || (pair.block.content ? pair.block.content.split('\n') : [])).map(s => s.trim()).filter(Boolean);
+                    const oldItems = (pair.orig.items || (pair.orig.content ? pair.orig.content.split('\n') : [])).map(s => s.trim()).filter(Boolean);
+                    if (JSON.stringify(newItems) !== JSON.stringify(oldItems)) {
+                        updatedSec.items = newItems;
+                        updatedSec.content = newItems.join('\n');
+                        secUpdated = true;
+                    }
+                    if (pair.block.itemRuns) {
+                        updatedSec.itemRuns = pair.block.itemRuns;
+                        secUpdated = true;
+                    }
+                    if (updatedSec.textRuns) {
+                        delete updatedSec.textRuns;
+                        secUpdated = true;
+                    }
+                } else if (updatedSec.type === 'heading') {
+                    const cleanContent = (pair.block.content || '').replace(/^[\r\n]+|[\r\n]+$/g, '').trim();
+                    if (cleanContent !== getSectionRawText(pair.orig)) {
+                        updatedSec.content = cleanContent;
+                        secUpdated = true;
+                    }
+                    if (pair.block.textRuns && pair.block.textRuns.length > 0) {
+                        const cleanRuns = pair.block.textRuns
+                            .map(r => ({ ...r, text: r.text.replace(/[\r\n]+/g, ' ').trim() }))
+                            .filter(r => r.text.length > 0);
+                        if (JSON.stringify(pair.orig.textRuns) !== JSON.stringify(cleanRuns)) {
+                            updatedSec.textRuns = cleanRuns;
+                            secUpdated = true;
+                        }
+                    } else if (updatedSec.textRuns) {
+                        delete updatedSec.textRuns;
+                        secUpdated = true;
+                    }
+                } else {
+                    if (pair.block.content !== undefined && pair.block.content !== getSectionRawText(pair.orig)) {
+                        updatedSec.content = pair.block.content;
+                        secUpdated = true;
+                    }
+                    if (pair.block.textRuns && pair.block.textRuns.length > 0) {
+                        if (JSON.stringify(pair.orig.textRuns) !== JSON.stringify(pair.block.textRuns)) {
+                            updatedSec.textRuns = pair.block.textRuns;
+                            secUpdated = true;
+                        }
+                    } else if (updatedSec.textRuns && (!pair.block.textRuns || pair.block.textRuns.length === 0)) {
+                        delete updatedSec.textRuns;
+                        secUpdated = true;
+                    }
+                }
+
+                if (pair.block.parasRuns && pair.block.parasRuns.length > 1) {
+                    updatedSec.parasRuns = pair.block.parasRuns;
+                    secUpdated = true;
+                } else if (updatedSec.parasRuns && (!pair.block.parasRuns || pair.block.parasRuns.length <= 1)) {
+                    delete updatedSec.parasRuns;
+                    secUpdated = true;
+                }
+                if (pair.block.rows && JSON.stringify(pair.orig.rows) !== JSON.stringify(pair.block.rows)) {
+                    updatedSec.rows = pair.block.rows;
+                    secUpdated = true;
+                }
+
+                // Subheading Page Break Guard: Level 2+ NEVER breaks page
+                if (updatedSec.type === 'heading' && updatedSec.level && updatedSec.level > 1) {
+                    updatedSec.pageBreakBefore = false;
+                } else if (pair.block.pageBreakBefore !== undefined) {
+                    updatedSec.pageBreakBefore = pair.block.pageBreakBefore;
+                }
+
+                resultSections.push(updatedSec);
+                if (secUpdated) changedCount++;
+            } else if (!pair.orig && pair.block) {
+                const bText = (pair.block.content || '').trim();
+                const isList = pair.block.type === 'bullet_list' || pair.block.type === 'numbered_list';
+                const listItems = isList ? (pair.block.items || (pair.block.content ? pair.block.content.split('\n').map(s => s.trim()).filter(Boolean) : [])) : undefined;
+
+                if (!bText && (!pair.block.rows || pair.block.rows.length === 0) && (!listItems || listItems.length === 0)) continue;
+
+                const isSubheading = pair.block.type === 'heading' && pair.block.level && pair.block.level > 1;
+
+                const newSec: DocumentSection = {
+                    id: randomUUID(),
+                    type: pair.block.type || 'paragraph',
+                    content: pair.block.content,
+                    level: pair.block.level,
+                    pageBreakBefore: isSubheading ? false : pair.block.pageBreakBefore,
+                };
+
+                if (isList) {
+                    newSec.items = listItems;
+                    if (pair.block.itemRuns) newSec.itemRuns = pair.block.itemRuns;
+                } else if (pair.block.rows) {
+                    newSec.rows = pair.block.rows;
+                } else {
+                    newSec.textRuns = pair.block.textRuns || [{
+                        text: pair.block.content,
+                        fontSize: 22,
+                        font: theme?.fontFamily || 'Arial',
+                        color: theme?.textColor || '333333',
+                    }];
+                }
+
+                resultSections.push(newSec);
+                changedCount++;
+            } else if (pair.orig && !pair.block) {
+                changedCount++;
+            }
+        }
+    }
+
+    return { updatedSections: resultSections, changedCount };
+}
 
 /**
  * Document Controller
@@ -447,6 +839,7 @@ export class DocumentController {
         const parsed = await extractSectionsFromDocx(buffer);
         const structure = versionData.structure as DocumentStructure;
         let changedSections = 0;
+        let orderChanged = false;
 
         // ── DIAGNOSTIC: Log what the parser found vs what the JSON structure has ──
         const structureSectionIds: string[] = [];
@@ -480,8 +873,28 @@ export class DocumentController {
             return text.replace(/(\*\*|__)(.*?)\1/g, '$2').replace(/(\*|_)(.*?)\1/g, '$2').replace(/#/g, '').trim();
         };
 
-        // ── Update section-level content ───────────────────────────────────────────
-        const updateSectionsRecursive = (sections: DocumentSection[]) => {
+        // ── Primary Path: Heading-Anchored Reconciler (Fluid Word Diffing) ────────
+        if (parsed.blocks && parsed.blocks.length > 0) {
+            const { updatedSections, changedCount } = reconcileSectionsHeadingAnchored(
+                structure.sections,
+                parsed.blocks,
+                structure.theme
+            );
+            changedSections = changedCount;
+            if (updatedSections.length !== structure.sections.length) {
+                orderChanged = true;
+            }
+            structure.sections = updatedSections;
+
+            loggerUtil.info('[CONTROLLER] Heading-anchored reconciliation applied', {
+                conversationId,
+                originalCount: structureSectionIds.length,
+                updatedCount: updatedSections.length,
+                changedSections,
+            });
+        } else {
+            // ── Fallback Path: Direct Bookmark/SDT Map Update (Legacy documents) ─────
+            const updateSectionsRecursive = (sections: DocumentSection[]) => {
             for (const section of sections) {
                 if (!section.id) continue;
                 const extracted = parsed.sections.get(section.id);
@@ -686,7 +1099,7 @@ export class DocumentController {
         const newOrder = parsed.sectionOrder;
 
         // Determine if relative order of sections actually changed
-        let orderChanged = false;
+        orderChanged = false;
         if (newOrder.length > 0) {
             const currentOrderFiltered = currentOrder.filter(id => newOrder.includes(id));
             const newOrderFiltered = newOrder.filter(id => currentOrder.includes(id));
@@ -739,6 +1152,7 @@ export class DocumentController {
             structure.sections = reordered;
 
             loggerUtil.info('Section order updated from user edit', { conversationId, newOrder });
+        }
         }
 
         // ── Update document-level fields ─────────────────────────────────────────
@@ -818,7 +1232,7 @@ export class DocumentController {
             return false;
         };
 
-        if (parsed.orphanBlocks.length > 0) {
+        if ((!parsed.blocks || parsed.blocks.length === 0) && parsed.orphanBlocks.length > 0) {
             // If most sections lost their bookmarks, the editor stripped them.
             // In this case orphan content is NOT new user text — it's existing content
             // that lost its bookmark. Skip ALL orphan insertion to prevent duplication.
