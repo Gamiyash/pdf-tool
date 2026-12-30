@@ -21,6 +21,8 @@ export const configureApp = (app: Application): void => {
         cors({
             origin: env.ALLOWED_ORIGINS,
             credentials: true,
+            // Let the browser read the stored version/revision of a downloaded or generated docx.
+            exposedHeaders: ['X-Doc-Version', 'X-Doc-Revision', 'Content-Disposition'],
         })
     );
 

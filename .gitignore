@@ -37,3 +37,7 @@ temp/
 # Testing
 coverage/
 .nyc_output/
+
+# Test fixtures with user data
+tests/fixtures/
+tsconfig.tsbuildinfo

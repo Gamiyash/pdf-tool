@@ -76,10 +76,20 @@ const extractRunsFromElement = (p: DomElement): { text: string; bold?: boolean; 
     const runs: { text: string; bold?: boolean; italic?: boolean; underline?: boolean; color?: string; font?: string; fontSize?: number }[] = [];
     if (!p || !p.childNodes) return runs;
 
-    for (let i = 0; i < p.childNodes.length; i++) {
-        const node = p.childNodes.item(i) as DomElement;
-        if (!node || node.nodeType !== 1) continue;
+    // B15: runs can sit inside inline wrappers (links, smart tags, tracked insertions, simple
+    // fields, inline content controls). Walk into them instead of skipping their text.
+    const INLINE_WRAPPERS = new Set(['w:hyperlink', 'w:smartTag', 'w:ins', 'w:fldSimple', 'w:sdt', 'w:sdtContent', 'w:customXml']);
+    const nodes: DomElement[] = [];
+    const collect = (parent: DomElement) => {
+        for (let i = 0; i < (parent.childNodes?.length || 0); i++) {
+            const n = parent.childNodes.item(i) as DomElement;
+            if (!n || n.nodeType !== 1) continue;
+            if (INLINE_WRAPPERS.has(n.nodeName)) collect(n); else nodes.push(n);
+        }
+    };
+    collect(p);
 
+    for (const node of nodes) {
         if (node.nodeName === 'w:br' || node.nodeName === 'w:cr') {
             runs.push({ text: '\n' });
             continue;
@@ -133,7 +143,8 @@ const extractRunsFromElement = (p: DomElement): { text: string; bold?: boolean; 
 
             runs.push({
                 text,
-                bold: bold || undefined,
+                // B19: keep an explicit "not bold" (<w:b w:val="0"/>) so a heading style cannot make it bold
+                bold,
                 italic: italic || undefined,
                 underline: underline || undefined,
                 color,
@@ -581,9 +592,16 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
                 lastBlock.content = lastBlock.items.join('\n');
             } else if (blockType === 'heading') {
                 const headingCleanText = text.replace(/^[\r\n]+|[\r\n]+$/g, '').trim();
-                const headingCleanRuns = runs
-                    .map(r => ({ ...r, text: r.text.replace(/[\r\n]+/g, ' ').trim() }))
-                    .filter(r => r.text.length > 0);
+                // B20: trim only the heading's outer edges; keep spaces between runs and inner line
+                // breaks (the builder renders `\n` as <w:br/>), otherwise runs glue ("here.1.3 Next").
+                const headingCleanRuns = runs.map(r => ({ ...r }));
+                while (headingCleanRuns.length && !headingCleanRuns[0].text.replace(/^\s+/, '')) headingCleanRuns.shift();
+                while (headingCleanRuns.length && !headingCleanRuns[headingCleanRuns.length - 1].text.replace(/\s+$/, '')) headingCleanRuns.pop();
+                if (headingCleanRuns.length) {
+                    headingCleanRuns[0].text = headingCleanRuns[0].text.replace(/^\s+/, '');
+                    const last = headingCleanRuns[headingCleanRuns.length - 1];
+                    last.text = last.text.replace(/\s+$/, '');
+                }
 
                 result.blocks.push({
                     type: blockType,

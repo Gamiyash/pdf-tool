@@ -181,6 +181,26 @@ export class ConversationRepository {
     }
 
     /**
+     * Record an already-stored version (document_versions row written first) and make it current.
+     * Keeps the embedded versions list (version number, prompt, fileName, AI JSON) that the chat
+     * service and the conversation list read.
+     */
+    async commitDocumentVersion(id: string, entry: IDocumentVersion): Promise<void> {
+        const existing = await Conversation.findById(id).select('document.currentVersion').lean().exec();
+        if (!existing) return;
+        if (!existing.document) {
+            await Conversation.findByIdAndUpdate(id, {
+                $set: { document: { currentVersion: entry.version, versions: [entry] } },
+            }).exec();
+        } else {
+            await Conversation.findByIdAndUpdate(id, {
+                $push: { 'document.versions': entry },
+                $set: { 'document.currentVersion': entry.version },
+            }).exec();
+        }
+    }
+
+    /**
      * Soft delete — archive the conversation
      */
     async archive(id: string): Promise<IConversation | null> {

@@ -31,6 +31,7 @@ import {
 } from '../types/document.types';
 import { loggerUtil } from '../utils/logger.util';
 import { AppError } from '../middleware/error.middleware';
+import { postprocessDocx } from './docx-postprocess';
 
 /**
  * Centralized font sizes (in half-points, where 2 hp = 1 pt).
@@ -76,15 +77,35 @@ const DEFAULT_THEME: DocumentTheme = {
  *  - number/boolean → convert to string
  *  - null/undefined → empty string
  */
+/**
+ * B16: strip only real markdown emphasis. A marker pair counts only when it wraps text at word
+ * boundaries: opened after start/space/bracket, closed before end/space/punctuation, with no space
+ * just inside. So `snake_case_names`, `*.ts`, `2 * 3 * 4` and `__init__` are kept verbatim.
+ */
+const EMPHASIS_BEFORE = '(^|[\\s(\\[{"\'])';
+const EMPHASIS_AFTER = '(?=$|[\\s.,;:!?)\\]}"\'])';
+const emphasis = (marker: string, inner: string) =>
+    new RegExp(`${EMPHASIS_BEFORE}${marker}(${inner})${marker}${EMPHASIS_AFTER}`, 'g');
+const RE_STRONG_STAR = emphasis('\\*\\*', '[^\\s*](?:[^*\\n]*?[^\\s*])?');
+const RE_STRONG_UNDER = emphasis('__', '[^\\s_](?:[^_\\n]*?[^\\s_])?');
+const RE_EM_STAR = emphasis('\\*', '[^\\s*](?:[^*\\n]*?[^\\s*])?');
+const RE_EM_UNDER = emphasis('_', '[^\\s_](?:[^_\\n]*?[^\\s_])?');
+const stripEmphasis = (text: string): string => {
+    // `__name__` / `_name_` with a bare identifier inside is more likely code (dunder, private names)
+    // than emphasis: keep it.
+    const unlessIdentifier = (m: string, pre: string, inner: string) => (/^\w+$/.test(inner) ? m : pre + inner);
+    return text
+        .replace(RE_STRONG_STAR, '$1$2')
+        .replace(RE_STRONG_UNDER, unlessIdentifier)
+        .replace(RE_EM_STAR, '$1$2')
+        .replace(RE_EM_UNDER, unlessIdentifier);
+};
+
 const normalizeText = (value: any): string => {
     if (value == null) return '';
 
     if (typeof value === 'string') {
-        return value
-            .replace(/\*\*(.+?)\*\*/g, '$1')
-            .replace(/\_\_(.+?)\_\_/g, '$1')
-            .replace(/\*(.+?)\*/g, '$1')
-            .replace(/\_(.+?)\_/g, '$1');
+        return stripEmphasis(value);
     }
 
     if (typeof value === 'number' || typeof value === 'boolean') {
@@ -200,35 +221,30 @@ export class DocumentService {
                                 color: theme.textColor || '333333',
                             },
                         },
-                    },
-                    paragraphStyles: [
-                        {
-                            id: 'Heading1',
-                            name: 'Heading 1',
-                            basedOn: 'Normal',
-                            next: 'Normal',
-                            quickFormat: true,
+                        // B32: the library always emits Heading1-6; override its Heading1-3 here instead of
+                        // defining them a second time in paragraphStyles (that produced duplicate style ids).
+                        heading1: {
                             run: { size: FONT_SIZES.h1, bold: true, font: theme.fontFamily || 'Arial', color: theme.headingColor },
                             paragraph: { spacing: { before: 400, after: 200 }, outlineLevel: 0 },
                         },
-                        {
-                            id: 'Heading2',
-                            name: 'Heading 2',
-                            basedOn: 'Normal',
-                            next: 'Normal',
-                            quickFormat: true,
+                        heading2: {
                             run: { size: FONT_SIZES.h2, bold: true, font: theme.fontFamily || 'Arial', color: theme.subHeadingColor },
                             paragraph: { spacing: { before: 300, after: 160 }, outlineLevel: 1 },
                         },
-                        {
-                            id: 'Heading3',
-                            name: 'Heading 3',
-                            basedOn: 'Normal',
-                            next: 'Normal',
-                            quickFormat: true,
+                        heading3: {
                             run: { size: FONT_SIZES.h3, bold: true, font: theme.fontFamily || 'Arial', color: theme.subHeadingColor },
                             paragraph: { spacing: { before: 240, after: 120 }, outlineLevel: 2 },
                         },
+                    },
+                    paragraphStyles: [
+                        // B32: Normal must exist (the editor resets inserted paragraphs to it). Its look comes from
+                        // docDefaults above; postprocess marks it w:default="1".
+                        { id: 'Normal', name: 'Normal', quickFormat: true },
+                        // Plan §6.2: block kinds are named by a paragraph style, not guessed from text. The look
+                        // stays as direct formatting on the paragraphs for now (moving it into styles is deferred).
+                        { id: 'Callout', name: 'Callout', basedOn: 'Normal', next: 'Normal', quickFormat: true },
+                        { id: 'Quote', name: 'Quote', basedOn: 'Normal', next: 'Normal', quickFormat: true },
+                        { id: 'References', name: 'References', basedOn: 'Normal', next: 'Normal', quickFormat: true },
                     ],
                 },
 
@@ -277,7 +293,7 @@ export class DocumentService {
                 sections: wordSections,
             });
 
-            const buffer = await Packer.toBuffer(doc);
+            const buffer = await postprocessDocx(await Packer.toBuffer(doc));
 
             loggerUtil.info('DOCX document built successfully (clean native Word, no SDT boxes)', {
                 bufferSize: buffer.length,
@@ -747,19 +763,29 @@ export class DocumentService {
         }
 
         if (section.textRuns && section.textRuns.length > 0) {
-            for (const run of section.textRuns) {
-                const sanitizedRunText = run.text.replace(/[\r\n]+/g, ' ').trim();
-                if (!sanitizedRunText) continue;
-                runChildren.push(new TextRun({
-                    text: sanitizedRunText,
-                    bold: run.bold ?? true,
-                    italics: run.italic || false,
-                    underline: run.underline ? {} : undefined,
-                    color: run.color || style.color,
-                    font: run.font || theme.fontFamily || 'Arial',
-                    size: run.fontSize || style.size,
-                }));
-            }
+            // B20: keep the spaces between runs (trim only the heading's outer edges) and render a `\n`
+            // inside the heading as a real line break instead of gluing the parts together.
+            const runs = section.textRuns.filter(r => r.text);
+            runs.forEach((run, idx) => {
+                let text = run.text;
+                if (idx === 0) text = text.replace(/^\s+/, '');
+                if (idx === runs.length - 1) text = text.replace(/\s+$/, '');
+                if (!text) return;
+                text.split(/\r?\n/).forEach((part, i) => {
+                    if (i > 0 && !part) { runChildren.push(new TextRun({ break: 1 })); return; }
+                    runChildren.push(new TextRun({
+                        text: part,
+                        break: i > 0 ? 1 : undefined,
+                        // B19: an unset run inherits bold from the Heading style; an explicit false stays false
+                        bold: run.bold,
+                        italics: run.italic || false,
+                        underline: run.underline ? {} : undefined,
+                        color: run.color || style.color,
+                        font: run.font || theme.fontFamily || 'Arial',
+                        size: run.fontSize || style.size,
+                    }));
+                });
+            });
         }
 
         if (runChildren.filter(c => !(c instanceof Bookmark)).length === 0) {
@@ -1094,6 +1120,7 @@ export class DocumentService {
         // 1. References heading — centered, bold, accent bottom border
         paragraphs.push(
             new Paragraph({
+                style: 'References',
                 pageBreakBefore: true,
                 alignment: AlignmentType.CENTER,
                 spacing: { after: 300, line: 276, lineRule: LineRuleType.AUTO },
@@ -1141,6 +1168,7 @@ export class DocumentService {
 
             paragraphs.push(
                 new Paragraph({
+                    style: 'References',
                     spacing: { after: 160, line: 276, lineRule: LineRuleType.AUTO },
                     indent: {
                         left: 720,      // 0.5 inch — continuation lines indented
@@ -1413,6 +1441,7 @@ export class DocumentService {
     private buildBlockquote(section: DocumentSection, theme: DocumentTheme, secId?: string): Paragraph {
         const secBm = secId ? [new Bookmark({ id: `sec_${secId}`, children: [new TextRun({ text: '' })] })] : [];
         return new Paragraph({
+            style: 'Quote',
             spacing: { after: 200, line: 360 },
             indent: { left: 720 },
             border: {
@@ -1450,6 +1479,7 @@ export class DocumentService {
             cellParagraphs = section.parasRuns.map((pRuns, index) => {
                 const secBm = (secId && index === 0) ? [new Bookmark({ id: `sec_${secId}`, children: [new TextRun({ text: '' })] })] : [];
                 return new Paragraph({
+                    style: 'Callout',
                     spacing: { before: 60, after: 120, line: 276, lineRule: LineRuleType.AUTO },
                     children: [
                         ...secBm,
@@ -1470,6 +1500,7 @@ export class DocumentService {
             cellParagraphs = (lines.length > 0 ? lines : ['']).map((line, index) => {
                 const secBm = (secId && index === 0) ? [new Bookmark({ id: `sec_${secId}`, children: [new TextRun({ text: '' })] })] : [];
                 return new Paragraph({
+                    style: 'Callout',
                     spacing: { before: 60, after: 120, line: 276, lineRule: LineRuleType.AUTO },
                     children: [
                         ...secBm,
