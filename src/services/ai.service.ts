@@ -1,4 +1,4 @@
-import { getGeminiModel } from '../config/gemini.config';
+import { generateContent, isGeminiBusy } from '../config/gemini.config';
 import { DocumentStructure, DocumentSection, EditDocumentResult } from '../types/document.types';
 import { loggerUtil } from '../utils/logger.util';
 import { AppError } from '../middleware/error.middleware';
@@ -118,7 +118,6 @@ export class AiService {
         template: DocumentTemplate = 'generic'
     ): Promise<GeneratedDocumentResult> {
         try {
-            const model = getGeminiModel();
             const skills = loadSkills(template);
 
             let userMessage = prompt;
@@ -149,42 +148,16 @@ Generate the document following ALL rules from the knowledge base. Return ONLY v
 
             loggerUtil.info(`Full Prompt Length: ${fullPrompt.length}`)
 
-            // Retry up to 3 times with exponential backoff for transient 503/429 errors
-            const MAX_RETRIES = 3;
-            let result: any;
-
-            for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-                try {
-                    result = await model.generateContent({
-                        contents: [
-                            {
-                                role: 'user',
-                                parts: [{ text: fullPrompt }],
-                            },
-                        ],
-                        generationConfig: {
-                            temperature: 0.9,
-                            maxOutputTokens: 95536,
-                            responseMimeType: 'application/json',
-                        },
-                    });
-                    break; // success — exit retry loop
-                } catch (err: any) {
-                    const isRetryable = err?.message?.includes('503') || err?.message?.includes('429');
-                    if (isRetryable && attempt < MAX_RETRIES) {
-                        const delayMs = 1000 * Math.pow(2, attempt - 1); // 1s, 2s, 4s
-                        loggerUtil.warn(`Gemini transient error on attempt ${attempt}/${MAX_RETRIES}, retrying in ${delayMs}ms`, {
-                            error: err.message
-                        });
-                        await new Promise(resolve => setTimeout(resolve, delayMs));
-                    } else {
-                        throw err; // non-retryable or out of retries
-                    }
-                }
-            }
-
-            const response = result.response;
-            const text = response.text();
+            // Retries on 429 / 5xx are done by the SDK (gemini.config.ts).
+            const response = await generateContent({
+                contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
+                config: {
+                    temperature: 0.9,
+                    maxOutputTokens: 95536,
+                    responseMimeType: 'application/json',
+                },
+            });
+            const text = response.text ?? '';
 
             // Log finish reason and response info for debugging
             const candidate = response.candidates?.[0];
@@ -209,9 +182,9 @@ Generate the document following ALL rules from the knowledge base. Return ONLY v
             return {
                 structure,
                 usageMetadata: usage ? {
-                    promptTokens: usage.promptTokenCount,
-                    completionTokens: usage.candidatesTokenCount,
-                    totalTokens: usage.totalTokenCount,
+                    promptTokens: usage.promptTokenCount ?? 0,
+                    completionTokens: usage.candidatesTokenCount ?? 0,
+                    totalTokens: usage.totalTokenCount ?? 0,
                 } : undefined
             };
 
@@ -223,8 +196,7 @@ Generate the document following ALL rules from the knowledge base. Return ONLY v
             }
 
             // User-friendly message for Gemini overload
-            const errMsg = (error as any)?.message || '';
-            if (errMsg.includes('503') || errMsg.includes('high demand')) {
+            if (isGeminiBusy(error)) {
                 throw new AppError(503, 'AI service is temporarily busy. Please try again in a moment.');
             }
 
@@ -243,7 +215,6 @@ Generate the document following ALL rules from the knowledge base. Return ONLY v
         template: 'generic' | 'academic' = 'generic'
     ): Promise<GeneratedEditResult> {
         try {
-            const model = getGeminiModel();
             const editTemplate: DocumentTemplate = `${template}_edit`;
             const skills = loadSkills(editTemplate);
 
@@ -264,41 +235,15 @@ ${prompt}
 
 Return ONLY valid JSON matching the edit format: { "updatedSections": [...], "deletedIds": [...] }`;
 
-            const MAX_RETRIES = 3;
-            let result: any;
-
-            for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-                try {
-                    result = await model.generateContent({
-                        contents: [
-                            {
-                                role: 'user',
-                                parts: [{ text: fullPrompt }],
-                            },
-                        ],
-                        generationConfig: {
-                            temperature: 0.5,
-                            maxOutputTokens: 65536,
-                            responseMimeType: 'application/json',
-                        },
-                    });
-                    break;
-                } catch (err: any) {
-                    const isRetryable = err?.message?.includes('503') || err?.message?.includes('429');
-                    if (isRetryable && attempt < MAX_RETRIES) {
-                        const delayMs = 1000 * Math.pow(2, attempt - 1);
-                        loggerUtil.warn(`Gemini transient error on edit attempt ${attempt}/${MAX_RETRIES}, retrying in ${delayMs}ms`, {
-                            error: err.message
-                        });
-                        await new Promise(resolve => setTimeout(resolve, delayMs));
-                    } else {
-                        throw err;
-                    }
-                }
-            }
-
-            const response = result.response;
-            const text = response.text();
+            const response = await generateContent({
+                contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
+                config: {
+                    temperature: 0.5,
+                    maxOutputTokens: 65536,
+                    responseMimeType: 'application/json',
+                },
+            });
+            const text = response.text ?? '';
 
             loggerUtil.info('Raw AI edit response received', {
                 responseLength: text.length,
@@ -338,9 +283,9 @@ Return ONLY valid JSON matching the edit format: { "updatedSections": [...], "de
             return {
                 editResult,
                 usageMetadata: usage ? {
-                    promptTokens: usage.promptTokenCount,
-                    completionTokens: usage.candidatesTokenCount,
-                    totalTokens: usage.totalTokenCount,
+                    promptTokens: usage.promptTokenCount ?? 0,
+                    completionTokens: usage.candidatesTokenCount ?? 0,
+                    totalTokens: usage.totalTokenCount ?? 0,
                 } : undefined
             };
 
@@ -349,8 +294,7 @@ Return ONLY valid JSON matching the edit format: { "updatedSections": [...], "de
 
             if (error instanceof AppError) throw error;
 
-            const errMsg = (error as any)?.message || '';
-            if (errMsg.includes('503') || errMsg.includes('high demand')) {
+            if (isGeminiBusy(error)) {
                 throw new AppError(503, 'AI service is temporarily busy. Please try again in a moment.');
             }
 

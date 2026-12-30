@@ -372,7 +372,7 @@ Rules for every phase:
 - Finish: `npm test` green, `npx tsc --noEmit` clean, every pinned bug the phase fixes switched from `it.failing` to `it`, `tests/BUGS.md` and this plan updated (status + measured numbers), manual check done.
 
 ### P0 — environment + browser proof
-- [ ] Node ≥ 20.16 installed; `node -v` recorded. *(still 20.14; engine works on it in all tests — upgrade pending)*
+- [x] Node ≥ 20.16 installed; `node -v` recorded. *(2026-12-30: Node 24.22.3 LTS, npm 11.19.1; also needed by `@google/genai` ≥ 22. Backend 127/127 tests + tsc green, frontend build green.)*
 - [x] `npm i -E @docx-editor.dev/core@2.17.0` in `Backend/`; same version as `frontend/package.json` (frontend also pinned exact).
 - [x] `src/services/docx-engine.service.ts` (open / paragraphs / execute / save / dispose).
 - [x] Test fixtures: `tests/fixtures/static/rich.docx` generator (`tests/helpers/richDoc.ts`) + 3000-paragraph generator; canonical XML compare helper (`tests/helpers/canon.ts`).

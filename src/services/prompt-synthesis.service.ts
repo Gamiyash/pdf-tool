@@ -1,4 +1,4 @@
-import { getGeminiModel } from '../config/gemini.config';
+import { generateContent } from '../config/gemini.config';
 import { loggerUtil } from '../utils/logger.util';
 import { MemoryService } from './memory.service';
 
@@ -80,16 +80,15 @@ export class PromptSynthesisService {
             recentMessageCount: recentMessages.length,
         });
 
-        const model = getGeminiModel();
-        const result = await model.generateContent({
+        const result = await generateContent({
             contents: [{ role: 'user', parts: [{ text: contextText }] }],
-            systemInstruction: SYNTHESIS_SYSTEM_PROMPT,
-            generationConfig: {
+            config: {
+                systemInstruction: SYNTHESIS_SYSTEM_PROMPT,
                 temperature: 0.2, // Low temperature — factual extraction, not creative
             },
         });
 
-        const synthesized = result.response.text().trim();
+        const synthesized = (result.text ?? '').trim();
 
         loggerUtil.info('Prompt synthesis complete', {
             conversationId,

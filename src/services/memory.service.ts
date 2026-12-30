@@ -1,4 +1,4 @@
-import { getGeminiModel } from '../config/gemini.config';
+import { generateContent } from '../config/gemini.config';
 import { loggerUtil } from '../utils/logger.util';
 import { ConversationRepository } from '../repositories/conversation.repository';
 import { MessageRepository } from '../repositories/message.repository';
@@ -143,16 +143,15 @@ export class MemoryService {
             : conversationText;
 
         try {
-            const model = getGeminiModel();
-            const result = await model.generateContent({
+            const result = await generateContent({
                 contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
-                systemInstruction: COMPACTION_PROMPT,
-                generationConfig: {
+                config: {
+                    systemInstruction: COMPACTION_PROMPT,
                     temperature: 0.3,          // Low temp → factual, dense, deterministic
                 },
             });
 
-            const newMemory = result.response.text().trim();
+            const newMemory = (result.text ?? '').trim();
 
             // Persist: new message count = prevCompactedCount + messages we just compacted
             const newCompactedCount = prevCompactedCount + messagesToCompact.length;

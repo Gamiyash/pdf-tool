@@ -1,5 +1,5 @@
-import { SchemaType } from '@google/generative-ai';
-import { getGeminiModel } from '../config/gemini.config';
+import { Type } from '@google/genai';
+import { generateContent } from '../config/gemini.config';
 import { env } from '../config/env.config';
 import { AppError } from '../middleware/error.middleware';
 import { loggerUtil } from '../utils/logger.util';
@@ -164,22 +164,21 @@ export class ChatService {
                 wasCompacted,
             });
 
-            const model = getGeminiModel();
             const startTime = Date.now();
 
-            const result = await model.generateContent({
+            const result = await generateContent({
                 contents,
-                systemInstruction: CHAT_SYSTEM_PROMPT,
-                generationConfig: {
+                config: {
+                    systemInstruction: CHAT_SYSTEM_PROMPT,
                     temperature: 0.7,
                     maxOutputTokens: 6096,
                     responseMimeType: 'application/json',
                     responseSchema: {
-                        type: SchemaType.OBJECT,
+                        type: Type.OBJECT,
                         properties: {
-                            reply: { type: SchemaType.STRING },
+                            reply: { type: Type.STRING },
                             intent: {
-                                type: SchemaType.STRING,
+                                type: Type.STRING,
                                 format: 'enum',
                                 enum: ['create', 'edit', 'chatting']
                             }
@@ -189,7 +188,7 @@ export class ChatService {
                 },
             });
 
-            const responseText = result.response.text();
+            const responseText = result.text ?? '';
             const responseTimeMs = Date.now() - startTime;
 
             // 6. Parse response
@@ -197,7 +196,7 @@ export class ChatService {
 
 
             // 7. Save assistant message + update conversation, and await synthesis in parallel
-            const usageMetadata = result.response.usageMetadata;
+            const usageMetadata = result.usageMetadata;
             // Wait for user message save first (needed for message count accuracy)
             await saveUserMsgPromise;
 
