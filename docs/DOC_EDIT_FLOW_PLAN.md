@@ -264,7 +264,7 @@ Each phase ends green on `npm test`.
 ### Phase 0 — Environment + browser proof (1 day)
 - Upgrade Node to ≥ 20.16; add `@docx-editor.dev/core@2.17.0` (exact) to the backend; `docx-engine.service.ts` skeleton.
 - Jest tests from the PoC: no-edit canonical equality (our doc + rich doc), paraId stability, duplicate de-dup, atomic / stale / conflict behaviour.
-- **Browser**: generate a doc with unique bookmark ids; in the app edit a word, paste a block, change a heading, delete a block, save with `DEBUG_CAPTURE_SAVES=1`; inspect with `tests/tools/inspect-capture.ts`: paraIds kept? paste ids? bookmarks and TOC anchors kept?
+- **Browser**: generate a doc with unique bookmark ids; in the app edit a word, paste a block, change a heading, delete a block, then download the stored file (`GET …/download`, identical to the bytes the editor saved) and inspect it: paraIds kept? paste ids? bookmarks and TOC anchors kept?
 - Open the captured files in Word and LibreOffice.
 - **Exit:** id mechanism confirmed (paraId or bookmark fallback); results recorded in `tests/EDITOR_XML_NOTES.md`.
 
@@ -276,7 +276,6 @@ Each phase ends green on `npm test`.
 - Upload limit 15 MB (B31).
 - Frontend: B29 (old versions `mode="view"`), B30 (flush before AI, read-only during AI), one save in flight, send base revision, handle 409.
 - Builder: B0 unique bookmark ids; B16 markdown stripping only for real `**x**`/`__x__`; B19 heading bold; B20 heading spacing; B28 `\t` → `<w:tab/>`; B32 no duplicate styles, add `Normal`, `Callout`, `Quote`, `References` styles; formatting in styles instead of on every run (§6.6).
-- Remove `DEBUG_CAPTURE_SAVES=1` from `.env` when done.
 - **Exit tests:** save stores exact bytes; no-edit save writes nothing; stale save → 409 and AI version intact; old version cannot be written; download = stored bytes; corrupt upload → 400.
 
 ### Phase 2 — Temporary AI bridge (½–1 day)
@@ -361,7 +360,7 @@ The engine supports `proposeInsertion` / `proposeDeletion` / `proposeReplacement
 
 - Unit: builder, engine wrapper, extractor, adapter (per op).
 - Endpoint: save / 409 / 400 / download / AI edit with a user save in between / restore.
-- Real data: capture with `DEBUG_CAPTURE_SAVES=1`, replay with `REPLAY_CAPTURES=1`.
+- Real data: download the stored file (`GET …/download[?version=N]`; stored bytes = editor bytes) into `tests/fixtures/`.
 - Manual per phase: generate → edit in browser → reload → AI edit → reload → open in Word and LibreOffice.
 
 ## 12. Execution checklist (end to end)
@@ -381,7 +380,7 @@ Rules for every phase:
 - [x] `tests/unit/engine.batch.test.ts`: atomic, stale revision, conflicting ops; one edit changes one block.
 - [x] Pin E1 / E1b / E2 as `it.failing` in `engine.findings.test.ts` (fixed by the harness adapter).
 - [x] B0 fixed early (needed for the browser bookmark check): `src/services/docx-postprocess.ts`.
-- [x] `tests/tools/p0-report.ts` for the browser captures.
+- [x] `tests/tools/p0-report.ts` for the browser captures (removed 2027-01-01 with the `DEBUG_CAPTURE_SAVES` switch; the download endpoint returns the same bytes).
 - [x] Browser (4 saves): paraIds on every paragraph, no duplicates, paste gets fresh ids, bookmarks + TOC anchors survive, browser ids = backend ids. Word edit / heading change / delete not captured yet.
 - [x] Browser (remaining, chat 6af84e84): word edit, style change, delete, merge keep ids correctly. Old path lost a heading + 3 blank paragraphs on reload (recorded).
 - [ ] Open captures in Word and LibreOffice: no repair prompt.
@@ -397,7 +396,7 @@ Rules for every phase:
 - [x] Builder fixes + named styles (B16, B19, B20, B28, B32; `Normal` / `Callout` / `Quote` / `References` styles applied by name, look unchanged). *Formatting in styles (§6.6) is **deferred to the harness plan**.* B20 is fixed in builder + parser; the old reconciler (`document.controller.ts`) still trims heading runs, so the `[B20]` reconcile test stays pinned until that path is replaced.
 - [x] Pinned tests switched to `it` for B0, B16, B19, B22, B23, B28, B29, B30, B31, B32; B20 builder/parser parts switched, its reconcile test stays pinned until P3. *(Marking reconciler-only bugs "removed" happens in P3.)*
 - [x] Manual: generate → edit → reload → identical; view old version → cannot write; edit while AI runs → blocked (user check 2026-12-30).
-- [ ] Remove `DEBUG_CAPTURE_SAVES=1` from `.env`.
+- [x] `DEBUG_CAPTURE_SAVES` switch removed from the code (2027-01-01); the `.env` line is now ignored.
 
 > **Scope note (2026-12-30):** P2 (bridge) was implemented together with P1, because without it an AI edit after a user save would read stale JSON.
 
@@ -411,7 +410,7 @@ Rules for every phase:
 - [x] Delete reconciler code + its tests (incl. `captured.replay`, old `inspect-capture`, `diagnose-*` tools, `scenario`/`assertions`/`fixtures`/`known` helpers); `npm test` + `tsc` green; `BUGS.md` final status for this stage.
 
 ### Harness — separate plan
-- [ ] Write `docs/AI_HARNESS_PLAN.md` (detailed) before any harness code.
+- [x] Write `docs/AI_HARNESS_PLAN.md` (detailed) before any harness code. *(2026-12-30; context side in `docs/CONTEXT_PLAN.md`)*
 
 ## 13. Open decisions
 1. ~~P0 result: paraId vs bookmark fallback~~ → **paraId** (browser check 2026-12-30).

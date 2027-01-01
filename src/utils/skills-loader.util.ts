@@ -59,24 +59,3 @@ export const loadSkills = (template: DocumentTemplate = 'generic'): string => {
         throw new AppError(500, `Skills file for template "${template}" not found.`);
     }
 };
-
-/**
- * Force reload a specific template's skills from disk.
- * Call this if you update a skills file at runtime.
- */
-export const reloadSkills = (template?: DocumentTemplate): void => {
-    if (template) {
-        skillsCache.delete(template);
-        loggerUtil.info(`Skills cache cleared for template: ${template}`);
-    } else {
-        skillsCache.clear();
-        loggerUtil.info('All skills cache cleared');
-    }
-};
-
-/**
- * Check if a string is a valid template name.
- */
-export const isValidTemplate = (value: string): value is DocumentTemplate => {
-    return value in TEMPLATE_FILES;
-};

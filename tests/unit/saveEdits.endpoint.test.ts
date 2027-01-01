@@ -2,7 +2,6 @@
  * saveUserEdits as the browser calls it: the editor's docx bytes are stored as-is on the head of the
  * current version, revision-checked. Nothing is parsed or rebuilt. DB and AI are mocked (in-memory).
  */
-import fs from 'fs';
 import JSZip from 'jszip';
 import { makeSampleStructure } from '../helpers/sampleDoc';
 import { buildDocx } from '../helpers/roundtrip';
@@ -20,6 +19,9 @@ jest.mock('../../src/repositories/document-version.repository', () => ({
 jest.mock('../../src/repositories/message.repository', () => ({ MessageRepository: jest.fn(() => ({})) }));
 jest.mock('../../src/services/ai.service', () => ({ AiService: jest.fn(() => ({})) }));
 jest.mock('../../src/services/prompt-synthesis.service', () => ({ PromptSynthesisService: jest.fn(() => ({})) }));
+
+// Document events go to the context manager (no DB in unit tests).
+jest.mock('../../src/context/context-manager', () => ({ contextManager: { recordDocEvent: jest.fn(async () => undefined) } }));
 
 import { DocumentController, MAX_DOCX_BYTES } from '../../src/controllers/document.controller';
 const controller = new DocumentController();
@@ -160,31 +162,5 @@ describe('POST save-edits: concurrency', () => {
         expect(o.status).toBe(409);
         expect(o.json).toMatchObject({ code: 'stale', currentRevision: 1 });
         expect(head().docx.equals(newer)).toBe(true);
-    });
-});
-
-describe('DEBUG_CAPTURE_SAVES', () => {
-    const spies: jest.SpyInstance[] = [];
-    afterEach(() => { process.env.DEBUG_CAPTURE_SAVES = '0'; spies.splice(0).forEach(s => s.mockRestore()); });
-
-    it('writes the stored head as .before.docx and the editor bytes as .after.docx', async () => {
-        process.env.DEBUG_CAPTURE_SAVES = '1';
-        const written: Record<string, Buffer> = {};
-        spies.push(jest.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined));
-        spies.push(jest.spyOn(fs, 'writeFileSync').mockImplementation((p: any, d: any) => { written[String(p)] = d; }));
-        const body = await edit('captured');
-        const out = await callSaveEdits(controller, body, q(1, 0));
-        expect(out.json).toMatchObject({ changed: true });
-        const after = Object.keys(written).find(k => k.endsWith('.after.docx'))!;
-        const before = Object.keys(written).find(k => k.endsWith('.before.docx'))!;
-        expect(written[after].equals(body)).toBe(true);
-        expect(written[before].equals(base)).toBe(true);
-    });
-
-    it('a failing capture does not break the save', async () => {
-        process.env.DEBUG_CAPTURE_SAVES = '1';
-        spies.push(jest.spyOn(fs, 'mkdirSync').mockImplementation(() => { throw new Error('disk full'); }));
-        const out = await callSaveEdits(controller, await edit('x'), q(1, 0));
-        expect(out.json).toMatchObject({ changed: true });
     });
 });

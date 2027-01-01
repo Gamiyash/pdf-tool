@@ -82,21 +82,6 @@ export class MessageRepository {
     }
 
     /**
-     * Get messages after a given skip offset (chronological order).
-     * Used to fetch messages that have NOT yet been compacted.
-     * fromIndex = compactedMessageCount (number of already-compacted messages)
-     */
-    async getMessagesFrom(conversationId: string, fromIndex: number, limit: number = 200): Promise<IMessage[]> {
-        return Message.find({
-            conversationId: new Types.ObjectId(conversationId),
-        })
-            .sort({ createdAt: 1 })
-            .skip(fromIndex)
-            .limit(limit)
-            .exec();
-    }
-
-    /**
      * Total message count for a conversation
      */
     async getMessageCount(conversationId: string): Promise<number> {

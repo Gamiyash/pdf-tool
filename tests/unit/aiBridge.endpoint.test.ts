@@ -27,6 +27,9 @@ jest.mock('../../src/services/prompt-synthesis.service', () => ({
     PromptSynthesisService: jest.fn(() => ({ synthesizePrompt: jest.fn(async () => 'USER INSTRUCTION') })),
 }));
 
+// Document events go to the context manager (no DB in unit tests).
+jest.mock('../../src/context/context-manager', () => ({ contextManager: { recordDocEvent: jest.fn(async () => undefined) } }));
+
 import { DocumentController } from '../../src/controllers/document.controller';
 const controller = new DocumentController();
 

@@ -1,11 +1,13 @@
 import { Type } from '@google/genai';
-import { generateContent } from '../config/gemini.config';
-import { env } from '../config/env.config';
+import { generateContent, geminiModelName } from '../config/gemini.config';
+
+/** A chat reply that takes longer than this is abandoned (the user can resend). */
+const CHAT_TIMEOUT_MS = 90_000;
 import { AppError } from '../middleware/error.middleware';
 import { loggerUtil } from '../utils/logger.util';
 import { ConversationRepository } from '../repositories/conversation.repository';
 import { MessageRepository } from '../repositories/message.repository';
-import { MemoryService } from './memory.service';
+import { contextManager } from '../context/context-manager';
 import { AiChatResponse, ChatResponse } from '../types/chat.types';
 import { MessageIntent } from '../models/message.model';
 
@@ -33,8 +35,23 @@ RULES FOR THE reply FIELD:
 - Escape all double-quotes inside the reply as \\".
 - The reply string must be on a SINGLE logical JSON line (use \\n for line breaks).
 
+=== CONTEXT BLOCKS ===
+The first user turn of the conversation is context written by the system, not a request from the user:
+- [CONVERSATION BRIEF] (only when earlier turns were summarized): a structured summary of the conversation before the
+  recent messages — goal, preferences, decisions, open items, facts. Treat it as true history and keep following it.
+- [DOCUMENT STATE]: the real current document, read from the database — whether a document exists, its version,
+  file name, title, heading outline and the most recent document events. It is always up to date and wins over
+  anything older in the conversation or the brief.
+  * If it says a document EXISTS: any request to generate, create, regenerate, rebuild, update or change the
+    document is "edit", never "create".
+  * If it says NO document has been generated yet: a request to build/generate the document is "create".
+- [DOCUMENT EVENT] lines between messages record changes made to the document at that point (by the AI or by
+  the user in the editor). They are not user messages; use them to understand references like "the change you
+  just made".
+The user's actual request is always the LAST user message.
+
 === INTENT CLASSIFICATION RULES ===
-Analyze the user's latest message AND the [DOCUMENT STATE] context below to classify their intent. Default to "chatting" when in doubt.
+Analyze the user's latest message AND the [DOCUMENT STATE] block (see CONTEXT BLOCKS) to classify their intent. Default to "chatting" when in doubt.
 
 1. "create" -> Use ONLY when ALL of these are true:
    - The [DOCUMENT STATE] says NO document has been generated yet.
@@ -62,17 +79,15 @@ Analyze the user's latest message AND the [DOCUMENT STATE] context below to clas
 export class ChatService {
     private conversationRepo: ConversationRepository;
     private messageRepo: MessageRepository;
-    private memoryService: MemoryService;
 
     constructor() {
         this.conversationRepo = new ConversationRepository();
         this.messageRepo = new MessageRepository();
-        this.memoryService = new MemoryService();
     }
 
     /**
      * Send a message to the AI and get a response.
-     * Memory is handled entirely by MemoryService (rolling compaction).
+     * Context (brief + document state + recent window) comes from the ContextManager; compaction runs after the reply.
      */
     async sendMessage(
         userId: string,
@@ -102,66 +117,19 @@ export class ChatService {
                 conversationTitle = title;
             }
 
-            // 2. Get memory context + check if a document already exists (in parallel)
-            const [{ compactedMemory, recentMessages, wasCompacted }, latestDocVersion] = await Promise.all([
-                this.memoryService.getContextForRequest(conversationId),
-                this.conversationRepo.getLatestDocumentVersion(conversationId),
-            ]);
-
-            const hasExistingDocument = !!latestDocVersion;
-
-            // 3. Build Gemini contents array
-            const contents: any[] = [];
-
-            //  a) Inject compacted memory as a synthetic turn (if any)
-            if (compactedMemory) {
-                contents.push({
-                    role: 'user',
-                    parts: [{ text: `[Conversation history summary — treat as full context]:\n${compactedMemory}` }]
-                });
-                contents.push({
-                    role: 'model',
-                    parts: [{ text: 'Understood. I have the full context from the conversation history.' }]
-                });
-            }
-
-            //  b) Inject document state so the AI classifies intent correctly
-            const docStateText = hasExistingDocument
-                ? `[DOCUMENT STATE]: A document has already been generated for this conversation (version ${latestDocVersion!.version}, filename: "${latestDocVersion!.fileName}"). Any user request to regenerate, rebuild, update, or change the document MUST be classified as "edit", NOT "create".`
-                : `[DOCUMENT STATE]: No document has been generated yet for this conversation. If the user asks to build or generate a document, classify as "create".`;
-
-            contents.push({ role: 'user', parts: [{ text: docStateText }] });
-            contents.push({ role: 'model', parts: [{ text: 'Understood. I will use this document state to guide my intent classification.' }] });
-
-            //  b) Recent messages verbatim (last 3, always full content)
-            for (const msg of recentMessages) {
-                if (!msg.content) continue;
-                contents.push({
-                    role: msg.role === 'assistant' ? 'model' : 'user',
-                    parts: [{ text: msg.content }]
-                });
-            }
-
-            //  c) New user message
-            contents.push({
-                role: 'user',
-                parts: [{ text: messageContent }]
+            // 2. Build the context (read-only, before the new user message is saved so it is not duplicated)
+            const built = await contextManager.build(conversationId, 'chat', {
+                systemInstruction: CHAT_SYSTEM_PROMPT,
+                newUserMessage: messageContent,
             });
+            const contents = built.contents;
 
-            // 4. Save user message (fire-and-forget)
-            const saveUserMsgPromise = this.messageRepo.create({
-                conversationId,
-                role: 'user',
-                content: messageContent
-            });
-
-            // 5. Call Chat AI
+            // 3. Call Chat AI. The user message is saved only after a reply exists: a failed call leaves
+            //    no unanswered message behind (it would otherwise be answered together with the next one).
             loggerUtil.info('Sending chat to Gemini', {
                 conversationId,
                 totalTurns: contents.length,
-                compactedMemoryChars: compactedMemory?.length ?? 0,
-                recentMessageCount: recentMessages.length,
-                wasCompacted,
+                ...built.stats,
             });
 
             const startTime = Date.now();
@@ -169,8 +137,8 @@ export class ChatService {
             const result = await generateContent({
                 contents,
                 config: {
-                    systemInstruction: CHAT_SYSTEM_PROMPT,
-                    temperature: 0.7,
+                    systemInstruction: built.systemInstruction,
+                    temperature: 0.7,   // dropped for Gemini 3+ (gemini.config.ts)
                     maxOutputTokens: 6096,
                     responseMimeType: 'application/json',
                     responseSchema: {
@@ -186,19 +154,28 @@ export class ChatService {
                         required: ['reply', 'intent']
                     }
                 },
-            });
+            }, { tier: 'light', timeoutMs: CHAT_TIMEOUT_MS });
 
             const responseText = result.text ?? '';
             const responseTimeMs = Date.now() - startTime;
 
-            // 6. Parse response
+            // 5. Parse response
             const aiResponse = this.parseAiResponse(responseText);
 
 
-            // 7. Save assistant message + update conversation, and await synthesis in parallel
+            // 6. Save user message, then assistant message (this order = createdAt order) + update conversation
             const usageMetadata = result.usageMetadata;
-            // Wait for user message save first (needed for message count accuracy)
-            await saveUserMsgPromise;
+            loggerUtil.info('Chat tokens', {
+                conversationId,
+                promptTokens: usageMetadata?.promptTokenCount,
+                cachedTokens: usageMetadata?.cachedContentTokenCount ?? 0,
+                outputTokens: usageMetadata?.candidatesTokenCount,
+            });
+            await this.messageRepo.create({
+                conversationId,
+                role: 'user',
+                content: messageContent
+            });
 
             // Save assistant message and increment count in parallel
             const [assistantMsg] = await Promise.all([
@@ -208,7 +185,7 @@ export class ChatService {
                     content: aiResponse.reply,
                     intent: aiResponse.intent,
                     metadata: {
-                        model: env.GEMINI_MODEL || 'gemini-2.5-flash',
+                        model: geminiModelName('light'),
                         responseTimeMs,
                         promptTokens: usageMetadata?.promptTokenCount,
                         completionTokens: usageMetadata?.candidatesTokenCount,
@@ -218,6 +195,9 @@ export class ChatService {
                 }),
                 this.conversationRepo.incrementMessageCountBy(conversationId, 2),
             ]);
+
+            // 7. Calibration + compaction trigger (compaction itself is not awaited; never throws)
+            await contextManager.afterChatCall(conversationId, built.stats, usageMetadata);
 
             return {
                 reply: aiResponse.reply,

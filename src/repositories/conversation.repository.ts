@@ -99,38 +99,6 @@ export class ConversationRepository {
     }
 
     /**
-     * Persist the result of a memory compaction.
-     * Stores the AI-generated summary and marks how many messages it covers.
-     */
-    async updateCompactedMemory(id: string, memory: string, messageCount: number): Promise<void> {
-        await Conversation.findByIdAndUpdate(id, {
-            $set: {
-                compactedMemory: memory,
-                compactedMessageCount: messageCount,
-            },
-        }).exec();
-    }
-
-    /**
-     * Lightweight read of only the fields needed for memory state checks.
-     */
-    async getCompactionState(id: string): Promise<{
-        compactedMemory?: string;
-        compactedMessageCount: number;
-        messageCount: number;
-    } | null> {
-        const conv = await Conversation.findById(id)
-            .select('compactedMemory compactedMessageCount messageCount')
-            .exec();
-        if (!conv) return null;
-        return {
-            compactedMemory: conv.compactedMemory,
-            compactedMessageCount: conv.compactedMessageCount ?? 0,
-            messageCount: conv.messageCount,
-        };
-    }
-
-    /**
      * Get the latest document version for a conversation (lightweight — only versions field)
      */
     async getLatestDocumentVersion(id: string): Promise<IDocumentVersion | null> {

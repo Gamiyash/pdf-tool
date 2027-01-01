@@ -33,12 +33,14 @@ export class HealthController {
      */
     getInfo = asyncHandler(async (req: Request, res: Response) => {
         const apiInfo = {
-            name: 'PDF Tools API',
+            name: 'PDF_Tool API',
             version: '1.0.0',
-            description: 'PDF manipulation and processing API',
+            description: 'AI document generator API',
             endpoints: {
                 health: '/api/health',
-                pdf: '/api/pdf',
+                auth: '/api/auth',
+                chat: '/api/chat',
+                document: '/api/document',
             },
         };
 

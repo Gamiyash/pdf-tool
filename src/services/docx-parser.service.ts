@@ -663,7 +663,7 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
             const tblRows: TableRowData[] = [];
 
             for (let r = 0; r < trNodes.length; r++) {
-                const tr = trNodes.item(r) as Element;
+                const tr = trNodes.item(r) as DomElement;
                 if (!tr) continue;
 
                 const rowText: string[] = [];
@@ -671,13 +671,13 @@ export const extractSectionsFromDocx = async (buffer: Buffer): Promise<ParsedDoc
                 const cells: TableCellData[] = [];
 
                 for (let c = 0; c < tcNodes.length; c++) {
-                    const tc = tcNodes.item(c) as Element;
+                    const tc = tcNodes.item(c) as DomElement;
                     if (!tc) continue;
 
                     const cellParas = tc.getElementsByTagName('w:p');
                     const cellLines: string[] = [];
                     for (let pIdx = 0; pIdx < cellParas.length; pIdx++) {
-                        const cp = cellParas.item(pIdx) as Element;
+                        const cp = cellParas.item(pIdx) as DomElement;
                         if (!cp) continue;
                         const runs = extractRunsFromElement(cp);
                         const t = runs.map(x => x.text).join('');

@@ -1,6 +1,4 @@
 import { Response } from 'express';
-import fs from 'fs';
-import path from 'path';
 import { randomUUID } from 'crypto';
 import { AiService } from '../services/ai.service';
 import { DocumentService } from '../services/document.service';
@@ -18,6 +16,7 @@ import { IStoredVersion } from '../models/document-version.model';
 import { DocumentVersionRepository, sha256 } from '../repositories/document-version.repository';
 import { normalizeDocx } from '../services/docx-engine.service';
 import { structureFromDocx } from '../services/ai-bridge.service';
+import { contextManager } from '../context/context-manager';
 
 export class DocumentController {
     private aiService: AiService;
@@ -259,7 +258,7 @@ export class DocumentController {
 
         if (conversationId) {
             loggerUtil.info('Synthesizing prompt from conversation history', { conversationId });
-            finalPrompt = await this.promptSynthesisService.synthesizePrompt(conversationId);
+            finalPrompt = await this.promptSynthesisService.synthesizePrompt(conversationId, intent);
             loggerUtil.info('Prompt synthesis complete', {
                 conversationId,
                 synthesizedLength: finalPrompt.length,
@@ -272,6 +271,7 @@ export class DocumentController {
         let structure: DocumentStructure;
         let usageMetadata: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
         let parent: number | undefined;   // version an AI edit started from
+        let changedBlocks: number | undefined;   // AI edit: updated + deleted sections
 
         const currentVersion = conv?.document?.currentVersion ?? 0;
         const head = intent === 'edit' && conversationId && conv && currentVersion >= 1
@@ -316,6 +316,7 @@ export class DocumentController {
             );
 
             structure = { ...current, sections: mergedSections };
+            changedBlocks = editResult.updatedSections.length + (editResult.deletedIds?.length || 0);
 
             loggerUtil.info('Edit merge complete', {
                 previousSections: current.sections.length,
@@ -370,6 +371,11 @@ export class DocumentController {
             storedVersion = version;
 
             loggerUtil.info('Document version saved', { conversationId, version, parent, fileName, bytes: docx.length });
+
+            // Document event for the conversation context (never throws)
+            await contextManager.recordDocEvent(conversationId, parent === undefined
+                ? { version, author: 'ai', kind: 'create', text: `Created "${structure.title || fileName}" (${structure.sections?.length ?? 0} sections)` }
+                : { version, author: 'ai', kind: 'ai_edit', text: clipAtWord(finalPrompt, 300), changed: changedBlocks });
 
             // Link the saved document version back to the triggering assistant message
             if (messageId) {
@@ -512,21 +518,6 @@ export class DocumentController {
             return;
         }
 
-        // Dev-only capture (off unless DEBUG_CAPTURE_SAVES=1): the stored head before the save and the
-        // exact bytes the editor sent, for tests/tools/inspect-capture.ts and p0-report.ts.
-        if (process.env.DEBUG_CAPTURE_SAVES === '1') {
-            try {
-                const dir = path.join(process.cwd(), 'tests', 'fixtures', 'docx', 'captured');
-                fs.mkdirSync(dir, { recursive: true });
-                const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-                const base = path.join(dir, `${conversationId.slice(0, 8)}-v${currentVersion}-${stamp}`);
-                fs.writeFileSync(`${base}.after.docx`, buffer);
-                fs.writeFileSync(`${base}.before.docx`, head.docx);
-            } catch (e) {
-                loggerUtil.warn('[CONTROLLER] DEBUG_CAPTURE_SAVES failed', { error: (e as Error).message });
-            }
-        }
-
         const updated = await this.versionRepo.updateHead(conversationId, currentVersion, baseRevision, buffer, hash);
         if (!updated) {
             // Another save committed between our read and our write.
@@ -535,6 +526,8 @@ export class DocumentController {
         }
 
         loggerUtil.info('User edits saved', { conversationId, version: currentVersion, revision: updated.headRevision, bytes: buffer.length });
+        // Document event (never throws; consecutive saves of one editing session are coalesced by the store)
+        await contextManager.recordDocEvent(conversationId, { version: currentVersion, author: 'user', kind: 'user_edit', text: 'User edited the document in the editor' });
         res.status(200).json({ success: true, version: currentVersion, revision: updated.headRevision, changed: true });
     });
 }
@@ -553,4 +546,13 @@ const assertReadableDocx = async (buffer: Buffer): Promise<void> => {
     if (!zip.file('word/document.xml')) {
         throw new AppError(400, 'The uploaded file is not a DOCX document (word/document.xml missing)');
     }
+};
+
+/** First `max` chars of a text, cut at a word boundary, with "…" when shortened (document event lines). */
+const clipAtWord = (text: string, max: number): string => {
+    const t = text.replace(/\s+/g, ' ').trim();
+    if (t.length <= max) return t;
+    const cut = t.slice(0, max - 1);
+    const sp = cut.lastIndexOf(' ');
+    return `${(sp > max * 0.6 ? cut.slice(0, sp) : cut).replace(/[\s,;:.-]+$/, '')}…`;
 };

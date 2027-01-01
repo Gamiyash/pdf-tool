@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import type { ConversationMemory, DocEvent } from '../context/types';
 
 // ============================================================
 // Document Version — stores each generated document snapshot
@@ -33,14 +34,34 @@ const DocumentVersionSchema = new Schema<IDocumentVersion>(
 // Conversation — a chat session between a user and the AI
 // ============================================================
 
+// Document event — one AI edit / user edit session / restore (src/context/types.ts DocEvent)
+const DocEventSchema = new Schema<DocEvent>(
+    {
+        at: { type: Date, required: true },
+        version: { type: Number, required: true },
+        author: { type: String, enum: ['ai', 'user'], required: true },
+        kind: { type: String, enum: ['create', 'ai_edit', 'user_edit', 'restore'], required: true },
+        text: { type: String, default: '' },
+        changed: { type: Number },
+        lastAt: { type: Date },
+    },
+    { _id: false }
+);
+
 export interface IConversation extends Document {
     userId: string;
     title: string;
     status: 'active' | 'archived';
     lastMessageAt: Date;
     messageCount: number;
-    compactedMemory?: string;        // AI-generated dense summary of old history (≤3000 chars)
-    compactedMessageCount: number;   // How many messages are captured in the compact (default 0)
+    /** @deprecated legacy string summary; read once to migrate into `memory` (src/context/memory.store.ts). */
+    compactedMemory?: string;
+    /** @deprecated legacy count of messages covered by compactedMemory. */
+    compactedMessageCount: number;
+    /** Structured conversation memory (src/context/types.ts). null until the first compaction / call. */
+    memory?: ConversationMemory | null;
+    /** Document change events, newest last (capped at CONTEXT_LIMITS.DOC_EVENTS_KEEP). */
+    docEvents?: DocEvent[];
     document: {
         currentVersion: number;
         versions: IDocumentVersion[];
@@ -84,6 +105,15 @@ const ConversationSchema = new Schema<IConversation>(
             type: Number,
             default: 0,
             min: 0,
+        },
+        // Written by src/context/memory.store.ts with atomic (pipeline / compare-and-set) updates.
+        memory: {
+            type: Schema.Types.Mixed,
+            default: null,
+        },
+        docEvents: {
+            type: [DocEventSchema],
+            default: [],
         },
         document: {
             type: {

@@ -145,12 +145,3 @@ export interface GenerateDocRequest {
     intent?: 'create' | 'edit'; // "edit" attaches latest doc JSON for modification
     messageId?: string;         // The assistant message _id that triggered this generation
 }
-
-/**
- * API response for document generation
- */
-export interface GenerateDocResponse {
-    success: boolean;
-    message: string;
-    fileName?: string;
-}

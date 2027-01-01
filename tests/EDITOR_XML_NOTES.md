@@ -11,11 +11,8 @@ For each scenario save two files into `tests/fixtures/docx/`: `<name>.before.doc
 Scenarios: A insert "Hello" in cover block · B duplicate 1.1 heading+paragraph · C edit a word · D edit a table cell · E add list item · F change alignment · G delete a block · H paste a table · I click-only (no edit) save.
 Then record here the before/after XML of the affected paragraph(s): `w:pPr` (jc/spacing/ind/pStyle), run splitting, bookmarks, numbering ids, paraId/rsid attributes.
 
-## Capturing real editor output (switch added to `saveUserEdits`)
-1. Start the backend with `DEBUG_CAPTURE_SAVES=1` (PowerShell: `$env:DEBUG_CAPTURE_SAVES='1'; npm run dev`).
-2. Reproduce the scenario in the UI (it auto-saves).
-3. Every save writes `tests/fixtures/docx/captured/<chat>-v<N>-<time>.after.docx` (what the editor sent) and `.before.structure.json` (the stored JSON it was reconciled against). Fixtures are gitignored.
-4. Tell me which timestamp is the interesting one; it becomes a permanent regression test.
+## Capturing real editor output
+The `DEBUG_CAPTURE_SAVES` switch was removed (2027-01-01). Saves store the editor's bytes as-is, so reproduce the scenario in the UI, then `GET /api/document/conversations/:id/download` (or `?version=N`) and save the file under `tests/fixtures/docx/` (gitignored).
 
 ## Log-derived facts about editor output (no capture needed)
 - Normal saves return all `sec_` bookmarks (`matched 250/250`); after a paste they drop to 2 (`matched 2/260`) and stay dropped until the document is rebuilt from JSON.
@@ -35,7 +32,7 @@ Engine: `@docx-editor.dev/core` 2.17.0 `createServerAutomationHost`, wrapped by 
 - One edit changes exactly one body block; other parts unchanged.
 - 3000 paragraphs: open ~1.0 s, ids+text ~0.25 s, edit ~0.06 s, save ~0.43 s.
 - Pinned findings for the harness: E1 (replace loses run formatting), E1b (whole-paragraph replace deletes footnote), E2 (insert after heading inherits Heading 1, no body font).
-- **Open (browser):** headless edits keep all bookmarks even with duplicate ids, but real browser captures lost them. Check with `tests/tools/p0-report.ts` now that B0 is fixed.
+- **Open (browser):** headless edits keep all bookmarks even with duplicate ids, but real browser captures lost them. Checked after the B0 fix, see below.
 
 ## Browser check (Phase 0, 2026-12-30, 4 saves of chat 6b33d59f, after the B0 fix; `tests/tools/p0-report.ts`)
 - **Every paragraph has a paraId, zero duplicates** in all 4 saves (537–549 paragraphs).
