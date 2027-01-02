@@ -28,6 +28,7 @@ jest.mock('../../src/services/prompt-synthesis.service', () => ({ PromptSynthesi
 jest.mock('../../src/context/context-manager', () => ({ contextManager: { recordDocEvent: jest.fn(async () => undefined) } }));
 
 import { DocumentController } from '../../src/controllers/document.controller';
+import { MAX_DOCX_BYTES } from '../../src/repositories/document-version.repository';
 const controller = new DocumentController();
 
 let base: Buffer;
@@ -73,9 +74,9 @@ describe('storage limit (B31)', () => {
     // MongoDB documents hold at most 16 MB; the save route accepted 25 MB.
     it('[B31] save-edits upload limit is at most 15 MB', () => {
         const src = fs.readFileSync(path.join(__dirname, '../../src/routes/document.routes.ts'), 'utf8');
-        const m = /express\.raw\(\{[^}]*limit:\s*'(\d+)mb'/.exec(src);
-        expect(m).not.toBeNull();
-        expect(Number(m![1])).toBeLessThanOrEqual(15);
+        // the upload cap is the shared storage limit, which stays under the 16 MB BSON document limit
+        expect(src).toMatch(/express\.raw\(\{[^}]*limit:\s*MAX_DOCX_BYTES/);
+        expect(MAX_DOCX_BYTES).toBeLessThanOrEqual(15 * 1024 * 1024);
     });
 });
 

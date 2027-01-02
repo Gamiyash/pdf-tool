@@ -1,5 +1,5 @@
 import createApp from './app';
-import { env } from './config/env.config';
+import { env, validateEnv } from './config/env.config';
 import { loggerUtil } from './utils/logger.util';
 import { connectDatabase, disconnectDatabase } from './config/database.config';
 // import { getRedisClient, disconnectRedis } from './config/redis.config';
@@ -7,6 +7,15 @@ import { connectDatabase, disconnectDatabase } from './config/database.config';
 const startServer = async () => {
     try {
         loggerUtil.info('Starting PDF Tools Backend Server...');
+
+        // Refuse to run in production with unsafe settings (forgeable sessions, localhost callbacks).
+        const problems = validateEnv();
+        if (problems.length) {
+            loggerUtil.error(`Refusing to start: unsafe production configuration:\n  - ${problems.join('\n  - ')}`);
+            process.exit(1);
+        }
+        if (!env.SESSION_SECRET) loggerUtil.warn('SESSION_SECRET is not set: using the development-only fallback (not allowed in production)');
+
         await connectDatabase();
 
         // Connect to Redis
@@ -33,7 +42,6 @@ const startServer = async () => {
 ║                                                            ║
 ║  Database Status:                                          ║
 ║  - MongoDB:   Connected ✓                                  ║
-║  - Redis:     Connected ✓                                  ║
 ║                                                            ║
 ╚════════════════════════════════════════════════════════════╝
       `);

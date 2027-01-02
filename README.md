@@ -23,6 +23,9 @@ Node 24 + Express + TypeScript + MongoDB backend of the AI document generator. G
 - `src/repositories`, `src/models`: MongoDB access
 - `src/skills`: prompt skill files per template
 
+## Production settings
+In `NODE_ENV=production` the server refuses to start unless `SESSION_SECRET` is a real secret (32+ chars, not the example) and, when Google sign-in is on, `PUBLIC_URL` is an https URL. It also trusts one proxy hop (`trust proxy`) so the secure session cookie works behind a TLS-terminating proxy. Register `PUBLIC_URL/api/auth/google/callback` in the Google Cloud console.
+
 ## API
 - `POST /api/chat/send`; `GET|DELETE /api/chat/conversations/:id`; `GET /api/chat/conversations/:id/messages`
 - `POST /api/document/generate` (create or AI edit; edits answer with `X-Edit-Status`, `X-Edit-Summary`, `X-Edit-Changed`), `POST /api/document/preview`

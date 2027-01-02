@@ -1,7 +1,7 @@
 import passport from 'passport';
 import { Strategy as LocalStrategy } from 'passport-local';
 import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
-import { env } from './env.config';
+import { env, googleCallbackUrl } from './env.config';
 import { authService } from '../services/auth.service';
 import { UserRepository } from '../repositories/user.repository';
 import dns from 'dns';
@@ -41,7 +41,7 @@ passport.use(new LocalStrategy(
 passport.use(new GoogleStrategy({
     clientID: env.GOOGLE_CLIENT_ID,
     clientSecret: env.GOOGLE_CLIENT_SECRET,
-    callbackURL: `http://localhost:${env.PORT}/api/auth/google/callback`
+    callbackURL: googleCallbackUrl(),   // PUBLIC_URL + /api/auth/google/callback (localhost in development)
 },
     async (accessToken, refreshToken, profile, done) => {
         try {

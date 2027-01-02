@@ -6,7 +6,7 @@ import compression from 'compression';
 import session from 'express-session';
 import MongoStore from 'connect-mongo';
 import passport from './passport';
-import { env } from './env.config';
+import { env, sessionSecret } from './env.config';
 import { errorHandler } from '../middleware/error.middleware';
 import { notFoundHandler } from '../middleware/notFound.middleware';
 import routes from '../routes';
@@ -34,8 +34,11 @@ export const configureApp = (app: Application): void => {
     app.use(compression());
 
     // Sessions & Passport Configuration
+    // Behind a TLS-terminating proxy / load balancer (any real deployment) Express must trust the
+    // X-Forwarded-Proto header, otherwise it thinks the request is http and never sets the secure cookie.
+    if (env.NODE_ENV === 'production') app.set('trust proxy', 1);
     app.use(session({
-        secret: process.env.SESSION_SECRET || 'dev-secure-session-secret-999',
+        secret: sessionSecret(),   // production refuses to start without a real one (validateEnv in server.ts)
         resave: false,
         saveUninitialized: false,
         store: MongoStore.create({ mongoUrl: env.MONGODB_URI }),
