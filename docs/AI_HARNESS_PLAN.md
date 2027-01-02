@@ -1,6 +1,25 @@
 # AI harness plan (edit first, create later)
 
-Status: **plan, not started.** Date: 2026-12-30.
+Status: **H0–H5 built (2027-01-02); the harness is the default AI edit engine.** Plan date: 2026-12-30.
+The bridge stays behind `AI_EDIT_ENGINE=bridge` until the user approves deleting it.
+
+## As built (where it differs from the plan below)
+
+| Plan | Built | Why |
+|---|---|---|
+| Ops run on the editor's headless engine (§3, §6) | Ops edit the WordprocessingML DOM (xmldom) in memory (`src/harness/draft.ts`, `xml.ts`, `ops.ts`); at commit the document goes **once** through the engine (`normalizeDocx`), so the stored file is serialized like an editor save | Raw engine ops lose bold (E1), drop footnotes (E1b), turn inserts after a heading into headings (E2), and have no table ops. Proven in `engine.findings.test.ts` |
+| Verification G1 | At commit every top-level block not touched (and every untouched header/footer part) must be canonically identical to the original, else `verify-failed` and nothing is stored. The eval re-checks this independently | — |
+| 8 tools incl. `doc_todo`, `doc_styles` | 6 tools: `doc_read`, `doc_outline`, `doc_search`, `doc_table`, `doc_apply`, `doc_finish` | the other two were not needed by any eval task; add when a task needs them |
+| Op list §6.1 | `replaceText` (id `*` = whole doc), `setText`, `insert` (heading/paragraph/bullet/numbered/quote/callout/table), `delete`, `setKind`, `format` (font + paragraph), `move`, `addRow`, `deleteRow` | `setKind` covers heading level and list ↔ paragraph |
+| Flat op schema | **Keyed** op items: `{"replaceText": {id, find, replace}}`, each op with its own `required` list (constrained decoding enforces them). Flat `{op, …}` still accepted | with the flat schema flash-lite mixed fields up (3 failed tries on a typo); keyed: 2 calls |
+| Mandatory review round | none: `doc_finish` is refused in a turn where ops failed; repeated identical errors abort | the eval shows small edits finish in 2 calls |
+| Header/footer | editable by id (`H1.0`, `F1.2`); fields read-only | — |
+| Static TOC | refreshed at commit from the headings (bookmarks added as needed); TOC ids never reported as changed | — |
+| Context | `[CONVERSATION BRIEF]` (context manager summary) + `[DOCUMENT]` view + `[TASK]` (the synthesized edit request) | — |
+| Idempotency | `editId` = the triggering message id; a retry returns the stored version | — |
+| Response | docx + `X-Edit-Status` (committed / no-change), `X-Edit-Summary`, `X-Edit-Changed`; the frontend shows the summary in the chat card and a note for no-change | — |
+
+Eval: `npm run eval:harness` (see §8 and `tests/eval/harness.eval.ts`); results below in §9.
 Depends on: `DOC_EDIT_FLOW_PLAN.md` (DOCX is the source of truth, paraId identity, engine wrapper, versions) and `CONTEXT_PLAN.md` (what conversation context the harness receives).
 Replaces: the temporary AI-edit bridge (`ai-bridge.service.ts` → `mergeSections` → full rebuild).
 
@@ -212,6 +231,21 @@ Limits (config, tuned by the eval): `MAX_STEPS = 12`, `MAX_TOOL_CALLS = 40`, `MA
 | Section rewrite on a 20-page doc | ≤ 6 calls |
 | Failed run | document byte-identical to before (always) |
 | Bridge | deleted |
+
+**Result 2027-01-02** (`npm run eval:harness`, gemini-3.5-flash-lite, 39 tasks: sample report, rich doc, 3000-paragraph doc, 2 real documents):
+
+| Metric | Result |
+|---|---|
+| Pass rate | **100 %** (39/39); first run 94.9 %: a move of plain blocks was reported as "no change" (fixed: moves are recorded and commit now also verifies block order) and the prompt made the model explore a long doc (7 calls → 3) |
+| Untouched blocks unchanged | **100 %** (commit verification + independent re-check in the eval, content and order) |
+| Small edits | all in 2 calls; 85 % inside every budget. Over: 4 runs by input tokens (8.5k on a 1.2k-token real doc: the 8k target only fits docs under ~1k tokens) and 1 by latency (18 s; Gemini latency varies 2–18 s for the same call) |
+| Section rewrite on a 20-page doc | 3 calls (target ≤ 6) |
+| Big doc (3000 paragraphs, headings view) | 2–4 calls |
+| Latency | p50 9 s, p95 18 s |
+| Failed run | never stores anything (aborted / no-change return no document) |
+| Bridge | **not deleted yet**: waits for the user's OK |
+
+Free-tier quota: a per-minute limit (429) is hit when tasks run in parallel; the eval runs one at a time and waits on 429.
 
 ---
 

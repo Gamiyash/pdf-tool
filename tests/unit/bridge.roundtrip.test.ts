@@ -2,7 +2,7 @@
  * Temporary AI bridge (plan §5): stored docx -> structureFromDocx -> (AI) -> buildDocx.
  * These tests simulate an AI edit that changes nothing: whatever is lost here is lost on EVERY
  * AI edit until the harness replaces the bridge. User saves are not affected (bytes stored as-is).
- * Known bridge limits are pinned with it.failing ("harness").
+ * The bridge limits are shown fixed by the harness at the end of this file.
  */
 import { randomUUID } from 'crypto';
 import { makeSampleStructure } from '../helpers/sampleDoc';
@@ -14,6 +14,10 @@ import {
 } from '../helpers/editDocx';
 import { structureFromDocx } from '../../src/services/ai-bridge.service';
 import type { DocumentStructure } from '../../src/types/document.types';
+import { normalizeDocx } from '../../src/services/docx-engine.service';
+import { Draft } from '../../src/harness/draft';
+import { applyOp } from '../../src/harness/ops';
+import { viewBlocks } from '../../src/harness/view';
 
 const meta = (s: DocumentStructure) => ({ title: s.title, fileName: s.fileName, theme: s.theme });
 
@@ -22,6 +26,19 @@ const viaBridge = async (mutate: (ctx: Ctx) => void, s = makeSampleStructure()) 
     const edited = await withDocument(await buildDocx(s), mutate);
     const structure = await structureFromDocx(edited, meta(s));
     return { structure, xml: await partXml(await buildDocx(structure)) };
+};
+
+/** user edit in the docx -> normalized -> harness AI edit (same-block op + an op elsewhere) -> committed docx. */
+const viaHarness = async (mutate: (ctx: Ctx) => void, s = makeSampleStructure()) => {
+    const edited = normalizeDocx(await withDocument(await buildDocx(s), mutate));
+    const d = await Draft.open(edited);
+    const bs = viewBlocks(d);
+    const other = bs.find(b => b.kind !== 'toc' && b.text.startsWith('Chapter two opening'))!;
+    applyOp(d, { op: 'setText', id: other.id, text: 'Chapter two opening rewritten by the AI.' });
+    const same = bs.find(b => b.kind !== 'toc' && b.text.startsWith('Example Corp builds'));
+    if (same) applyOp(d, { op: 'replaceText', id: same.id, find: 'backend', replace: 'cloud' });
+    const xml = await partXml((await d.commit()).docx);
+    return { xml: xml.replace(/<w:p [^>]*>/g, '<w:p>') };
 };
 
 const bodyParas = (xml: string) => xml.match(/<w:p>(?:(?!<\/w:p>).)*?<\/w:p>|<w:p\/>/gs) ?? [];
@@ -137,14 +154,16 @@ describe('bridge: formatting read from the docx', () => {
     });
 });
 
-describe('bridge limits (lost on AI edits until the harness replaces the bridge)', () => {
-    it.failing('[B15] harness: the link target (URL) of a hyperlink is kept', async () => {
-        const { xml } = await viaBridge(ctx => wrapRunsInHyperlink(ctx, findBlock(ctx, 'Example Corp builds')));
+// The bridge loses these on every AI edit. The harness edits the stored docx in place, so an AI edit
+// (here: one in the same block where it matters, plus one elsewhere) keeps them. Bridge: AI_EDIT_ENGINE=bridge.
+describe('what the bridge loses, the harness keeps', () => {
+    it('[B15] harness: the link target (URL) of a hyperlink is kept', async () => {
+        const { xml } = await viaHarness(ctx => wrapRunsInHyperlink(ctx, findBlock(ctx, 'Example Corp builds')));
         expect(paraOf(xml, 'Example Corp builds')).toContain('<w:hyperlink');
     });
 
-    it.failing('[B24] harness: merged table cells (gridSpan) are kept', async () => {
-        const { xml } = await viaBridge(ctx => {
+    it('[B24] harness: merged table cells (gridSpan) are kept', async () => {
+        const { xml } = await viaHarness(ctx => {
             const tr = findBlock(ctx, 'Attribute').getElementsByTagName('w:tr').item(1);
             const tcs = tr.getElementsByTagName('w:tc');
             const tcPr = tcs.item(0).getElementsByTagName('w:tcPr')[0] || tcs.item(0).insertBefore(ctx.dom.createElement('w:tcPr'), tcs.item(0).firstChild);
@@ -154,13 +173,13 @@ describe('bridge limits (lost on AI edits until the harness replaces the bridge)
         expect(xml).toContain('w:gridSpan w:val="2"');
     });
 
-    it.failing('[B25] harness: nested list level (ilvl=1) is kept', async () => {
-        const { xml } = await viaBridge(ctx => findBlock(ctx, 'Redis queues').getElementsByTagName('w:ilvl')[0].setAttribute('w:val', '1'));
+    it('[B25] harness: nested list level (ilvl=1) is kept', async () => {
+        const { xml } = await viaHarness(ctx => findBlock(ctx, 'Redis queues').getElementsByTagName('w:ilvl')[0].setAttribute('w:val', '1'));
         expect(paraOf(xml, 'Redis queues')).toContain('w:ilvl w:val="1"');
     });
 
-    it.failing('[B26] harness: an inline image is kept', async () => {
-        const { xml } = await viaBridge(ctx => {
+    it('[B26] harness: an inline image is kept', async () => {
+        const { xml } = await viaHarness(ctx => {
             const ref = findBlock(ctx, 'Example Corp builds');
             const p = makeParagraphLike(ctx, ref, 'Figure 1');
             const r = ctx.dom.createElement('w:r'); r.appendChild(ctx.dom.createElement('w:drawing')); p.appendChild(r);
@@ -169,8 +188,8 @@ describe('bridge limits (lost on AI edits until the harness replaces the bridge)
         expect(xml).toContain('w:drawing');
     });
 
-    it.failing('[B2] harness: alignment set by the user is kept', async () => {
-        const { xml } = await viaBridge(ctx => {
+    it('[B2] harness: alignment set by the user is kept', async () => {
+        const { xml } = await viaHarness(ctx => {
             const p = findBlock(ctx, 'Example Corp builds');
             let pPr = p.getElementsByTagName('w:pPr')[0];
             if (!pPr) { pPr = ctx.dom.createElement('w:pPr'); p.insertBefore(pPr, p.firstChild); }

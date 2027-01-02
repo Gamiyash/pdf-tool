@@ -58,6 +58,7 @@ export const makeVersionRepoMock = (store: Store) => ({
     }),
     getVersion: jest.fn(async (_c: string, version: number) => copyRow(store.rows.get(version))),
     getLatest: jest.fn(async () => copyRow([...store.rows.values()].sort((a, b) => b.version - a.version)[0])),
+    getByEditId: jest.fn(async (_c: string, editId: string) => copyRow([...store.rows.values()].find(r => r.editId === editId))),
     updateHead: jest.fn(async (_c: string, version: number, expected: number, bytes: Buffer, hash: string) => {
         const d = store.delayMs.shift() ?? 0;
         if (d) await new Promise(r => setTimeout(r, d));

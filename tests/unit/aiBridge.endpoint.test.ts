@@ -12,6 +12,8 @@ import { partXml } from '../helpers/xml';
 import { normalizeDocx } from '../../src/services/docx-engine.service';
 
 const store = makeStore();
+// These tests cover the old JSON bridge (kept behind AI_EDIT_ENGINE=bridge until the harness eval passes).
+process.env.AI_EDIT_ENGINE = 'bridge';
 const convRepo = makeConvRepoMock(store);
 const versionRepo = makeVersionRepoMock(store);
 const ai = { generateDocumentStructure: jest.fn(), editDocumentStructure: jest.fn() };

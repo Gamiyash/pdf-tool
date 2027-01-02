@@ -4,12 +4,13 @@ import { DocumentController } from '../controllers/document.controller';
 import { AppError } from '../middleware/error.middleware';
 
 import { requireAuth } from '../middleware/auth.middleware';
+import { MAX_DOCX_BYTES } from '../repositories/document-version.repository';
 
 const router = Router();
 const documentController = new DocumentController();
 
-/** Upload cap for save-edits (B31: a MongoDB document holds at most 16 MB). */
-export const SAVE_EDITS_LIMIT = '15mb';
+/** Upload cap for save-edits = the storage limit (B31: a MongoDB document holds at most 16 MB). */
+export const SAVE_EDITS_LIMIT = `${MAX_DOCX_BYTES / (1024 * 1024)} MB`;
 
 /** body-parser reports an oversize body as a plain error with type 'entity.too.large'; answer 413, not 500. */
 const tooLarge = (err: any, _req: Request, _res: Response, next: NextFunction) =>
@@ -31,7 +32,7 @@ router.get('/conversations/:conversationId/download', requireAuth, documentContr
 router.post(
     '/conversations/:conversationId/save-edits',
     requireAuth,
-    express.raw({ type: 'application/octet-stream', limit: '15mb' }),
+    express.raw({ type: 'application/octet-stream', limit: MAX_DOCX_BYTES }),
     tooLarge,
     documentController.saveUserEdits
 );

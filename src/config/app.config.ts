@@ -22,7 +22,7 @@ export const configureApp = (app: Application): void => {
             origin: env.ALLOWED_ORIGINS,
             credentials: true,
             // Let the browser read the stored version/revision of a downloaded or generated docx.
-            exposedHeaders: ['X-Doc-Version', 'X-Doc-Revision', 'Content-Disposition'],
+            exposedHeaders: ['X-Doc-Version', 'X-Doc-Revision', 'Content-Disposition', 'X-Edit-Status', 'X-Edit-Summary', 'X-Edit-Changed'],
         })
     );
 

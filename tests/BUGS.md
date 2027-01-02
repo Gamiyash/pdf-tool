@@ -2,7 +2,7 @@
 
 ## Status after Phase 3 (2026-12-30)
 User saves now store the editor's DOCX bytes as-is (no parse, no reconcile, no rebuild); the reconciler and its tests are deleted.
-AI edits still go through the **temporary bridge** (stored docx -> parser -> JSON -> AI -> builder) until the AI harness replaces it; tests: `bridge.roundtrip.test.ts`.
+AI edits go through the **AI harness** (`src/harness/`, default since 2027-01-02). The old bridge (stored docx -> parser -> JSON -> AI -> builder) is still reachable with `AI_EDIT_ENGINE=bridge` until it is deleted; tests: `bridge.roundtrip.test.ts`.
 
 | Bugs | Status |
 |---|---|
@@ -10,7 +10,8 @@ AI edits still go through the **temporary bridge** (stored docx -> parser -> JSO
 | B1, B4, B5, B7, B8, B9, B17, B18, B21, perf | **Removed**: they lived in the reconcile step, which no longer exists |
 | B2, B3, B6, B10, B11, B12, B13, B24, B25, B26, B27 | **Removed for user edits** (bytes stored as-is) |
 | B10, B11, B12, B13, B15 (text) | **Fixed on the bridge** too: blank lines, page breaks, heading levels, link text survive an AI edit |
-| B2 (alignment), B3/B6 (containers, cell formatting), B14 (references heuristic), B15 (link URL), B24 (merged cells), B25 (nested lists), B26 (images), B27 (split list numbering), soft line break | **Bridge limits**: lost only on AI edits; fixed by the harness (pinned `it.failing` in `bridge.roundtrip` where testable) |
+| B2 (alignment), B15 (link URL), B24 (merged cells), B25 (nested lists), B26 (images) | **Fixed for AI edits by the harness** (2027-01-02, default engine): tests in `bridge.roundtrip` ("what the bridge loses, the harness keeps") |
+| B3/B6 (containers, cell formatting), B14 (references heuristic), B27 (split list numbering), soft line break | **Not applicable with the harness**: it edits the DOCX in place and verifies every block it did not edit is byte-identical at commit. They remain bridge limits (`AI_EDIT_ENGINE=bridge`) until the bridge is deleted |
 
 The sections below are the original findings (2026-12-29), kept for reference.
 

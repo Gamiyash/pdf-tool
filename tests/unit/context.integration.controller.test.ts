@@ -11,6 +11,7 @@ import { normalizeDocx } from '../../src/services/docx-engine.service';
 const store = makeStore();
 const convRepo = makeConvRepoMock(store);
 const versionRepo = makeVersionRepoMock(store);
+process.env.AI_EDIT_ENGINE = 'bridge'; // edit events of the bridge path; the harness path has its own test
 const ai = { generateDocumentStructure: jest.fn(), editDocumentStructure: jest.fn() };
 const synth = { synthesizePrompt: jest.fn(async (..._a: any[]) => 'Shorten the introduction and add three next steps.') };
 const cm = { recordDocEvent: jest.fn(async (..._a: any[]) => undefined) };

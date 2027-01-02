@@ -7,6 +7,19 @@ import mongoose, { Schema, Types } from 'mongoose';
 
 export type VersionAuthor = 'ai' | 'user';
 
+export interface AiEditRecord {
+    summary: string;
+    ops: unknown[];
+    changedIds: string[];
+    createdIds: string[];
+    deletedIds: string[];
+    model: string;
+    runId: string;
+    steps: number;
+    usage: { input: number; output: number; thoughts: number; cached: number };
+    ms: number;
+}
+
 export interface IStoredVersion {
     conversationId: Types.ObjectId;
     version: number;
@@ -21,6 +34,8 @@ export interface IStoredVersion {
     editId?: string;
     /** The AI JSON a created version was built from (debugging only, never read back for edits). */
     createJson?: Record<string, any>;
+    /** AI harness edit that produced this version: summary, ops, changed ids, usage. */
+    ai?: AiEditRecord;
     createdAt: Date;
     updatedAt: Date;
 }
@@ -37,11 +52,13 @@ const StoredVersionSchema = new Schema<IStoredVersion>(
         bytesHash: { type: String, required: true },
         editId: { type: String },
         createJson: { type: Schema.Types.Mixed },
+        ai: { type: Schema.Types.Mixed },
     },
     { timestamps: true, collection: 'document_versions' }
 );
 
 StoredVersionSchema.index({ conversationId: 1, version: 1 }, { unique: true });
+StoredVersionSchema.index({ conversationId: 1, editId: 1 }, { sparse: true });
 
 const DocumentVersion = mongoose.model<IStoredVersion>('DocumentVersion', StoredVersionSchema);
 

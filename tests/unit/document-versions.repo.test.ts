@@ -3,7 +3,7 @@ const model = { create: jest.fn(), findOne: jest.fn(), findOneAndUpdate: jest.fn
 jest.mock('../../src/models/document-version.model', () => ({ __esModule: true, default: model }));
 
 import { Types } from 'mongoose';
-import { DocumentVersionRepository, sha256 } from '../../src/repositories/document-version.repository';
+import { DocumentVersionRepository, sha256, MAX_DOCX_BYTES } from '../../src/repositories/document-version.repository';
 
 const CID = '6b33d59fa7672ba936d5e30b';
 const chain = (value: any) => {
@@ -33,6 +33,20 @@ describe('DocumentVersionRepository', () => {
     it('createVersion rethrows other errors', async () => {
         model.create.mockRejectedValue(new Error('db down'));
         await expect(repo.createVersion({ conversationId: CID, version: 1, author: 'ai', docx: bytes })).rejects.toThrow('db down');
+    });
+
+    it('[B31] every write refuses a docx over the storage limit (413) and stores nothing', async () => {
+        const big = Buffer.alloc(MAX_DOCX_BYTES + 1);
+        await expect(repo.createVersion({ conversationId: CID, version: 2, author: 'ai', docx: big })).rejects.toMatchObject({ statusCode: 413, message: expect.stringMatching(/limit is 15 MB.*Nothing was saved/) });
+        await expect(repo.updateHead(CID, 1, 0, big, sha256(big))).rejects.toMatchObject({ statusCode: 413 });
+        expect(model.create).not.toHaveBeenCalled();
+        expect(model.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('a docx of exactly the limit is stored', async () => {
+        model.create.mockImplementation(async (d: any) => ({ toObject: () => d }));
+        const max = Buffer.alloc(MAX_DOCX_BYTES);
+        expect(await repo.createVersion({ conversationId: CID, version: 2, author: 'ai', docx: max })).not.toBeNull();
     });
 
     it('getVersion converts a BSON Binary (lean) to a Buffer', async () => {

@@ -244,6 +244,20 @@ export class ContextManager {
         }
     }
 
+    /**
+     * The structured summary only (preferences, decisions, facts …), for consumers that get the
+     * current request separately (the edit harness). Empty string when there is none. Never throws.
+     */
+    async briefText(conversationId: string): Promise<string> {
+        try {
+            const loaded = await memoryStore.load(conversationId);
+            return renderSummary((loaded?.memory ?? emptyMemory()).sections).trim();
+        } catch (e) {
+            loggerUtil.warn('briefText failed; continuing without a brief', { conversationId, error: (e as Error).message });
+            return '';
+        }
+    }
+
     /** Plain-text rendering of a built context (for models that take one text, e.g. prompt synthesis). */
     renderAsText(ctx: BuiltContext): string {
         const blocks: string[] = [];

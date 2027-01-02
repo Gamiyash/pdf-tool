@@ -13,10 +13,19 @@ import { MessageRepository } from '../repositories/message.repository';
 import JSZip from 'jszip';
 import { IConversation, IDocumentVersion } from '../models/conversation.model';
 import { IStoredVersion } from '../models/document-version.model';
-import { DocumentVersionRepository, sha256 } from '../repositories/document-version.repository';
+import { DocumentVersionRepository, sha256, MAX_DOCX_BYTES } from '../repositories/document-version.repository';
 import { normalizeDocx } from '../services/docx-engine.service';
 import { structureFromDocx } from '../services/ai-bridge.service';
 import { contextManager } from '../context/context-manager';
+import { runEdit } from '../harness/loop';
+import { GeminiModel } from '../harness/model';
+import path from 'path';
+
+/** AI edit engine: the harness (default) or the old JSON bridge (AI_EDIT_ENGINE=bridge). */
+export const aiEditEngine = (): 'harness' | 'bridge' => (process.env.AI_EDIT_ENGINE === 'bridge' ? 'bridge' : 'harness');
+
+/** Header-safe text (URI-encoded, capped). */
+const headerText = (s: string, max = 1500): string => encodeURIComponent(s.slice(0, max));
 
 export class DocumentController {
     private aiService: AiService;
@@ -210,6 +219,91 @@ export class DocumentController {
     }
 
     /**
+     * AI edit with the harness: the model edits the stored head docx through tools; a verified
+     * result becomes version N+1. Aborted runs store nothing (the document stays as it was).
+     * Response: the docx bytes + X-Doc-Version / X-Doc-Revision, X-Edit-Status (committed |
+     * no-change), X-Edit-Summary (URI-encoded), X-Edit-Changed (changed + created ids).
+     */
+    private async editWithHarness(res: Response, a: {
+        conversationId: string; conv: IConversation; head: IStoredVersion; currentVersion: number; task: string; messageId?: string;
+    }): Promise<void> {
+        const { conversationId, conv, head, currentVersion } = a;
+        const brief = await contextManager.briefText(conversationId);
+        const result = await runEdit({
+            docx: head.docx, version: currentVersion, task: a.task, brief,
+            model: new GeminiModel('main'),
+            traceDir: process.env.HARNESS_TRACE === '0' ? undefined : path.join(process.cwd(), 'logs', 'harness'),
+        });
+        loggerUtil.info('AI edit (harness) finished', {
+            conversationId, status: result.status, reason: result.reason, steps: result.steps, toolCalls: result.toolCalls,
+            ops: result.ops.length, changed: result.changedIds.length, created: result.createdIds.length, deleted: result.deletedIds.length,
+            usage: result.usage, view: result.view, ms: result.ms, runId: result.runId, model: result.model,
+        });
+
+        if (result.status === 'aborted') {
+            const busy = result.reason === 'model-error' && /429|503|overload|high demand/i.test(result.summary);
+            throw new AppError(busy ? 503 : 422, `The AI could not complete the edit (${result.reason}). Your document was not changed.`);
+        }
+
+        if (result.status === 'no-change') {
+            this.setDocxHeaders(res, `document-v${currentVersion}.docx`, head.docx.length, currentVersion, head.headRevision);
+            res.setHeader('X-Edit-Status', 'no-change');
+            res.setHeader('X-Edit-Summary', headerText(result.summary));
+            res.send(head.docx);
+            return;
+        }
+
+        // The user's head must not have moved while the AI worked (the editor is read-only, but check).
+        const now = await this.versionRepo.getVersion(conversationId, currentVersion);
+        if (now && now.headRevision !== head.headRevision) {
+            throw new AppError(409, 'The document changed while the AI was editing. Nothing was applied; please try again.');
+        }
+
+        const version = currentVersion + 1;
+        const docx = result.docx!;
+        const row = await this.versionRepo.createVersion({
+            conversationId, version, parent: currentVersion, author: 'ai', docx, editId: a.messageId,
+            ai: {
+                summary: result.summary, ops: result.ops, changedIds: result.changedIds, createdIds: result.createdIds, deletedIds: result.deletedIds,
+                model: result.model, runId: result.runId, steps: result.steps, usage: result.usage, ms: result.ms,
+            },
+        });
+        if (!row) throw new AppError(409, `Document version v${version} was created by another request; reload the conversation`);
+
+        const meta = (this.embeddedEntry(conv, currentVersion)?.structure
+            ?? conv.document?.versions?.[conv.document.versions.length - 1]?.structure
+            ?? {}) as DocumentStructure;
+        const { sections: _sections, ...metaOnly } = meta;
+        const fileName = metaOnly.fileName || 'document.docx';
+        await this.conversationRepo.commitDocumentVersion(conversationId, {
+            version,
+            structure: { ...metaOnly, sections: [] },
+            prompt: a.task,
+            fileName,
+            promptTokens: result.usage.input,
+            completionTokens: result.usage.output + result.usage.thoughts,
+            totalTokens: result.usage.input + result.usage.output + result.usage.thoughts,
+            createdAt: new Date(),
+        });
+        loggerUtil.info('Document version saved', { conversationId, version, parent: currentVersion, fileName, bytes: docx.length, engine: 'harness' });
+
+        await contextManager.recordDocEvent(conversationId, {
+            version, author: 'ai', kind: 'ai_edit', text: clipAtWord(result.summary, 300),
+            changed: result.changedIds.length + result.createdIds.length + result.deletedIds.length,
+        });
+        if (a.messageId) {
+            try { await this.messageRepo.linkDocumentVersion(a.messageId, version); }
+            catch (e) { loggerUtil.error('Failed to link document version to message', e as Error, { conversationId, messageId: a.messageId }); }
+        }
+
+        this.setDocxHeaders(res, fileName, docx.length, version, 0);
+        res.setHeader('X-Edit-Status', 'committed');
+        res.setHeader('X-Edit-Summary', headerText(result.summary));
+        res.setHeader('X-Edit-Changed', [...result.changedIds, ...result.createdIds].slice(0, 200).join(','));
+        res.send(docx);
+    }
+
+    /**
      * Generate or edit a DOCX document
      * POST /api/document/generate
      * Body: { conversationId?, intent?, prompt?, documentType?, template? }
@@ -253,6 +347,19 @@ export class DocumentController {
             userId
         });
 
+        // ── Idempotent AI edit: the same triggering message never edits twice ──────
+        if (intent === 'edit' && conversationId && messageId) {
+            const done = await this.versionRepo.getByEditId(conversationId, messageId);
+            if (done) {
+                loggerUtil.info('AI edit already applied for this message; returning it', { conversationId, messageId, version: done.version });
+                this.setDocxHeaders(res, `document-v${done.version}.docx`, done.docx.length, done.version, done.headRevision);
+                res.setHeader('X-Edit-Status', 'committed');
+                if (done.ai?.summary) res.setHeader('X-Edit-Summary', headerText(done.ai.summary));
+                res.send(done.docx);
+                return;
+            }
+        }
+
         // ── Step 1: Resolve the prompt ────────────────────────────────────────────
         let finalPrompt: string;
 
@@ -277,6 +384,11 @@ export class DocumentController {
         const head = intent === 'edit' && conversationId && conv && currentVersion >= 1
             ? await this.storedVersion(conversationId, conv, currentVersion)
             : null;
+
+        if (head && conv && conversationId && aiEditEngine() === 'harness') {
+            await this.editWithHarness(res, { conversationId, conv, head, currentVersion, task: finalPrompt, messageId });
+            return;
+        }
 
         if (head && conv) {
             // ── EDIT FLOW (temporary bridge): JSON parsed fresh from the stored head docx ──
@@ -532,8 +644,8 @@ export class DocumentController {
     });
 }
 
-/** Upload cap for one docx (B31: a MongoDB document holds at most 16 MB). */
-export const MAX_DOCX_BYTES = 15 * 1024 * 1024;
+/** Upload cap for one docx: defined with the storage rule in the repository. */
+export { MAX_DOCX_BYTES };
 
 /** Cheap validation for user saves (no engine): the zip opens and has word/document.xml. */
 const assertReadableDocx = async (buffer: Buffer): Promise<void> => {
